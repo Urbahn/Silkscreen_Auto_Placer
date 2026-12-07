@@ -1,24 +1,33 @@
+// Auto Place Silkscreen
+//
 // How to use:
-// 1) Run script from pcb layout
-// 2) Any unplaced silkscreen will be moved off the board
+// 1) Run script from pcb layout (select components first to place only those)
+// 2) Pick options in the GUI and press Run
 // 3) A popup message box will appear on completion
-
+// 4) Ctrl+Z undoes the whole run in one step
+//
 // HALT EXECUTION: ctrl + PauseBreak
-
-// Performance notes:
-// - Obstacles (pads, tracks, arcs, vias, component bodies, other silkscreen) are
-//   cached once per component into in-memory rectangle lists. Candidate positions
-//   are then tested with pure integer math instead of spatial iterators, which is
-//   orders of magnitude faster on big boards.
-// - Trial moves are done without BeginModify/EndModify; only the final accepted
-//   position is committed with proper undo/notification bracketing.
+//
+// How it works:
+// - Every designator in scope is first parked outside the board, then each
+//   one is placed in turn, smallest components first.
+// - Obstacles (pads, tracks, arcs, vias, component bodies, other silkscreen)
+//   near each component are cached once into in-memory rectangle lists.
+//   Candidate positions are then tested with pure integer math.
+// - One search engine (Place_Designator) is used by every pass. It scans a
+//   ring grid around each enabled autoposition and keeps the best-scoring
+//   clear spot (closest to the ideal spot, earlier positions in the list
+//   preferred, not crowding other silkscreen, closest to its own component).
+// - Undo: the whole run is one PreProcess/PostProcess block, and every
+//   designator/component is recorded (PCBM_BeginModify) before its first
+//   change, so a single Ctrl+Z restores the original board. Trial moves in
+//   between are made without notifications for speed; that is safe because
+//   the first record of each object always holds its original state.
 
 // TODO:
-// - Iterate through all good placement positions, use the one with the lowest x/y --> x2/y2 delta square distance
 // - Only allow 2 silk designators close to eachother if they are perpendicular to eachother
-// - Option to move unplaced silkscreen on top of components at the end of the script?
-// - Add Mechanical Layer options to GUI
-// - Use Courtyard layer tracks
+// - Use the real component body / courtyard shape instead of its bounding box
+// - Take clearances from the board's silkscreen design rules
 
 uses
   Winapi, ShellApi, Win32.NTDef, Windows, Messages, SysUtils, Classes,
@@ -34,6 +43,32 @@ const
   // so negative values overflow. All coordinates stored in the obstacle TLists
   // are offset by this bias to guarantee they stay positive.
   COORD_BIAS = 100000000;
+
+  // Text size limits [mils]
+  MIN_SILK_SIZE = 30; // Smallest automatic starting size
+  ABS_MIN_SILK_SIZE = 25; // Never shrink below this
+  SILK_SIZE_DELTA = 5; // Shrink by this much when no spot is found
+
+  // Search grids (radius in steps, step in mils)
+  PASS1_RADIUS = 2; // First pass: +/- 10 mil around each position
+  PASS1_STEP = 5;
+  RETRY_RADIUS = 8; // Retry pass: +/- 40 mil
+  RETRY_STEP = 5;
+  WIGGLE_RADIUS = 10; // 2nd pass: +/- 100 mil
+  WIGGLE_STEP = 10;
+
+  // Scoring [mils^2]; lower is better. Distance from the ideal spot is the
+  // squared offset in mils, the rest are penalties added on top.
+  ORDER_WEIGHT = 10; // Per place further down the Position list
+  CROWD_MARGIN = 100000; // 10 mil: other silkscreen closer than this ...
+  CROWD_PENALTY = 50; // ... costs this much per text object
+  AMBIG_PENALTY = 100000; // 2nd pass: ambiguous spot only as a last resort
+  AMBIG_TOL_MILS = 2; // Other part must be this much closer to count
+
+  // How Place_Designator treats spots closer to another component
+  AMBIG_IGNORE = 0;
+  AMBIG_REJECT = 1;
+  AMBIG_PENALIZE = 2;
 
 var
   AllowUnderList: TStringList;
@@ -53,6 +88,7 @@ var
   RotationStrategy: Integer;
   WiggleEnabled: Boolean;
   UnhideAllDesignators: Boolean;
+  AvoidAmbiguous: Boolean;
 
   // Obstacle cache. Rebuilt once per component; rectangles are stored with any
   // padding margins and COORD_BIAS already baked in so candidate tests are
@@ -64,11 +100,17 @@ var
   // integers that are safe to add negative offsets to.
   BaseL, BaseB, BaseR, BaseT: TStringList;
   BaseX, BaseY, BaseIdx: TStringList;
+  // Neighbor component rectangles (real coordinates, as strings) and the own
+  // component rectangle, used to reject spots closer to another component
+  NbrL, NbrB, NbrR, NbrT: TStringList;
+  OwnL, OwnB, OwnR, OwnT: TCoord;
   // Component body rectangles occupy the first BodyRectCnt slots of the group A
   // lists; anything fully covered by one of them is pruned at cache-build time
   BodyRectCnt: Integer;
   BoardRect: TCoordRect;
   BoardIsRectangular: Boolean;
+  // Where designators are parked while waiting / when they fail
+  ParkX, ParkY: TCoord;
 
   // May want different Bounding Rectangles depending on the object
 function Get_Obj_Rect(Obj: IPCB_ObjectClass): TCoordRect;
@@ -154,6 +196,54 @@ begin
   result := False;
 end;
 
+{ ..............................................................................
+  Undo support: record an object's state before changing it. Inside the
+  PreProcess/PostProcess block of Main every record joins one undo step.
+  .............................................................................. }
+procedure Begin_Modify(Obj: IPCB_Primitive);
+begin
+  PCBServer.SendMessageToRobots(Obj.I_ObjectAddress, c_Broadcast,
+    PCBM_BeginModify, c_NoEventData);
+  Obj.BeginModify;
+end;
+
+procedure End_Modify(Obj: IPCB_Primitive);
+begin
+  Obj.EndModify;
+  PCBServer.SendMessageToRobots(Obj.I_ObjectAddress, c_Broadcast,
+    PCBM_EndModify, c_NoEventData);
+end;
+
+// Starting text height for a designator (fixed, or scaled to the component)
+function Start_Size(Slk: IPCB_Text): TCoord;
+begin
+  if SilkscreenIsFixedSize then
+    result := SilkscreenFixedSize
+  else
+    result := MilsToCoord(Get_Silk_Size(Slk, MIN_SILK_SIZE));
+end;
+
+// Apply a text height; the stroke width follows it (1/5) unless fixed
+procedure Apply_Size(Slk: IPCB_Text; SizeC: TCoord);
+begin
+  Slk.Size := SizeC;
+  if SilkscreenIsFixedWidth then
+    Slk.Width := SilkscreenFixedWidth
+  else
+    Slk.Width := SizeC div 5;
+end;
+
+// True if an angle is closer to horizontal (0/180) than to vertical (90/270)
+function Is_Rot_Horizontal(Rot: Float): Boolean;
+var
+  a: Integer;
+begin
+  a := Round(Rot) mod 180;
+  if a < 0 then
+    a := a + 180;
+  result := (a < 45) or (a >= 135);
+end;
+
 // Add one obstacle rectangle to the cache. GroupB is silkscreen text, which the
 // moving designator is allowed to overlap by SLKPAD. COORD_BIAS keeps every
 // stored value positive so it survives the round trip through TList pointers.
@@ -180,9 +270,7 @@ begin
     // Skip rectangles fully covered by a component body rectangle already in
     // the cache (e.g. a neighbor's pads): any candidate hitting them hits the
     // body too, so pruning them can never change the outcome, but it shrinks
-    // the list every candidate is tested against. Contained = not sticking
-    // out on any side; only < and > are used, the same operators proven in
-    // Candidate_Is_Clear.
+    // the list every candidate is tested against.
     For j := 0 to BodyRectCnt - 1 do
     begin
       if not((Lb < ObsAL.Items[j]) or (Rb > ObsAR.Items[j]) or
@@ -205,6 +293,7 @@ var
   Iterator: IPCB_SpatialIterator;
   Obj: IPCB_ObjectClass;
   Cmp: IPCB_Component;
+  Own: IPCB_Component;
   Rect: TCoordRect;
   Delta: TCoord;
 begin
@@ -216,7 +305,18 @@ begin
   ObsBB.Clear;
   ObsBR.Clear;
   ObsBT.Clear;
+  NbrL.Clear;
+  NbrB.Clear;
+  NbrR.Clear;
+  NbrT.Clear;
   BodyRectCnt := 0;
+
+  Own := Slk.Component;
+  Rect := Get_Obj_Rect(Own);
+  OwnL := Rect.Left;
+  OwnB := Rect.Bottom;
+  OwnR := Rect.Right;
+  OwnT := Rect.Top;
 
   // Component bodies -> parent component footprint rectangles. These go FIRST
   // so everything they fully cover (a neighbor's pads etc.) can be pruned.
@@ -246,6 +346,30 @@ begin
     Board.SpatialIterator_Destroy(Iterator);
   end;
   BodyRectCnt := ObsAL.Count;
+
+  // Neighbor components on the same side, for the "closest to own part" check
+  if AvoidAmbiguous then
+  begin
+    Iterator := Board.SpatialIterator_Create;
+    Iterator.AddFilter_ObjectSet(MkSet(eComponentObject));
+    Iterator.AddFilter_LayerSet(MkSet(Own.Layer));
+    Iterator.AddFilter_Area(RegionL, RegionB, RegionR, RegionT);
+    Cmp := Iterator.FirstPCBObject;
+    while Cmp <> nil do
+    begin
+      if (Cmp.I_ObjectAddress <> Own.I_ObjectAddress) and
+        (Cmp.Layer = Own.Layer) and (not Allow_Under(Cmp, AllowUnderList)) then
+      begin
+        Rect := Get_Obj_Rect(Cmp);
+        NbrL.Add(IntToStr(Rect.Left));
+        NbrB.Add(IntToStr(Rect.Bottom));
+        NbrR.Add(IntToStr(Rect.Right));
+        NbrT.Add(IntToStr(Rect.Top));
+      end;
+      Cmp := Iterator.NextPCBObject;
+    end;
+    Board.SpatialIterator_Destroy(Iterator);
+  end;
 
   // Silkscreen text, tracks & arcs on the same overlay layer
   Iterator := Board.SpatialIterator_Create;
@@ -365,47 +489,109 @@ begin
   result := True;
 end;
 
-// Moves silkscreen reference designators to board origin. Used as initialization step.
-procedure Move_Silk_Off_Board(OnlySelected: Boolean);
+// Gap between two rectangles in mils (0 if they touch or overlap). Inputs are
+// real signed coordinates, never TList items, so subtraction is safe.
+function Rect_Gap_Mils(aL: TCoord; aB: TCoord; aR: TCoord; aT: TCoord;
+  bL: TCoord; bB: TCoord; bR: TCoord; bT: TCoord): Float;
 var
-  Iterator: IPCB_BoardIterator;
-  Slk: IPCB_Text;
+  gx, gy: Float;
 begin
-  Iterator := Board.BoardIterator_Create;
-  Iterator.AddFilter_ObjectSet(MkSet(eTextObject));
-  Iterator.AddFilter_IPCB_LayerSet(MkSet(eTopOverlay, eBottomOverlay));
-  Iterator.AddFilter_Method(eProcessAll);
-
-  // Iterate through silkscreen reference designators.
-  Slk := Iterator.FirstPCBObject;
-  while Slk <> nil do
-  begin
-    // Leave hidden designators alone (e.g. hidden by a previous run)
-    if Slk.IsDesignator and (not Slk.IsHidden) then
-    begin
-      if (OnlySelected and Slk.Component.Selected) or (not OnlySelected) then
-      begin
-        TextProperites.Add(Slk.Text + '.Rotation=' + IntToStr(Slk.Rotation));
-        TextProperites.Add(Slk.Text + '.Width=' + IntToStr(Slk.Width));
-        TextProperites.Add(Slk.Text + '.Size=' + IntToStr(Slk.size));
-        TextProperites.Add(Slk.Text + '.XLocation=' + IntToStr(Slk.XLocation));
-        TextProperites.Add(Slk.Text + '.YLocation=' + IntToStr(Slk.YLocation));
-
-        Slk.BeginModify;
-        Slk.MoveToXY(Board.XOrigin - 1000000, Board.YOrigin - 1000000);
-        Slk.EndModify;
-        // Move slightly off board origin
-      end;
-    end;
-
-    Slk := Iterator.NextPCBObject;
-  end;
-  Board.BoardIterator_Destroy(Iterator);
+  gx := 0;
+  gy := 0;
+  if bL > aR then
+    gx := (bL - aR) / 10000
+  else if aL > bR then
+    gx := (aL - bR) / 10000;
+  if bB > aT then
+    gy := (bB - aT) / 10000
+  else if aB > bT then
+    gy := (aB - bT) / 10000;
+  result := Sqrt((gx * gx) + (gy * gy));
 end;
 
-// Turn the Designator display back on for every component so previously
-// hidden designators are included in the placement run
-procedure Unhide_All_Designators(Dummy: Integer);
+// True if the candidate sits clearly closer to another component than to its
+// own one, so a reader would pair the designator with the wrong part
+function Is_Ambiguous(L: TCoord; B: TCoord; R: TCoord; T: TCoord): Boolean;
+var
+  i: Integer;
+  OwnGap: Float;
+begin
+  result := False;
+  OwnGap := Rect_Gap_Mils(L, B, R, T, OwnL, OwnB, OwnR, OwnT);
+  if OwnGap <= AMBIG_TOL_MILS then
+    Exit;
+  For i := 0 to NbrL.Count - 1 do
+  begin
+    if Rect_Gap_Mils(L, B, R, T, StrToInt(NbrL.Get(i)), StrToInt(NbrB.Get(i)),
+      StrToInt(NbrR.Get(i)), StrToInt(NbrT.Get(i))) + AMBIG_TOL_MILS < OwnGap
+    then
+    begin
+      result := True;
+      Exit;
+    end;
+  end;
+end;
+
+// Extra score for a clear candidate: crowding and ambiguity. Returns -1 if
+// the candidate must be rejected.
+function Candidate_Penalty(L: TCoord; B: TCoord; R: TCoord; T: TCoord;
+  AmbigMode: Integer): Integer;
+var
+  i: Integer;
+  Lb, Bb, Rb, Tb: TCoord;
+begin
+  result := 0;
+
+  if (AmbigMode <> AMBIG_IGNORE) and AvoidAmbiguous then
+  begin
+    if Is_Ambiguous(L, B, R, T) then
+    begin
+      if AmbigMode = AMBIG_REJECT then
+      begin
+        result := -1;
+        Exit;
+      end;
+      result := AMBIG_PENALTY;
+    end;
+  end;
+
+  // Crowding: other silkscreen text within CROWD_MARGIN (biased domain)
+  Lb := L + COORD_BIAS - CROWD_MARGIN;
+  Bb := B + COORD_BIAS - CROWD_MARGIN;
+  Rb := R + COORD_BIAS + CROWD_MARGIN;
+  Tb := T + COORD_BIAS + CROWD_MARGIN;
+  For i := 0 to ObsBL.Count - 1 do
+  begin
+    if not((Bb > ObsBT.Items[i]) or (Tb < ObsBB.Items[i]) or
+      (Lb > ObsBR.Items[i]) or (Rb < ObsBL.Items[i])) then
+      result := result + CROWD_PENALTY;
+  end;
+end;
+
+// Store a designator's original properties (for "Restore Original Position"),
+// record it and its component for undo, and park it outside the board
+procedure Park_Initial(Slk: IPCB_Text);
+var
+  Cmp: IPCB_Component;
+begin
+  TextProperites.Add(Slk.Text + '.Rotation=' + IntToStr(Slk.Rotation));
+  TextProperites.Add(Slk.Text + '.Width=' + IntToStr(Slk.Width));
+  TextProperites.Add(Slk.Text + '.Size=' + IntToStr(Slk.Size));
+  TextProperites.Add(Slk.Text + '.XLocation=' + IntToStr(Slk.XLocation));
+  TextProperites.Add(Slk.Text + '.YLocation=' + IntToStr(Slk.YLocation));
+
+  Cmp := Slk.Component;
+  Begin_Modify(Cmp);
+  Begin_Modify(Slk);
+  Cmp.ChangeNameAutoposition := eAutoPos_Manual;
+  Slk.MoveToXY(ParkX, ParkY);
+  End_Modify(Slk);
+  End_Modify(Cmp);
+end;
+
+// Turn the Designator display back on so previously hidden designators are
+// included in the placement run. Respects the Place Selected filter.
+procedure Unhide_All_Designators(OnlySelected: Boolean);
 var
   Iterator: IPCB_BoardIterator;
   Cmp: IPCB_Component;
@@ -418,11 +604,11 @@ begin
   Cmp := Iterator.FirstPCBObject;
   while Cmp <> nil do
   begin
-    if not Cmp.NameOn then
+    if (not Cmp.NameOn) and ((not OnlySelected) or Cmp.Selected) then
     begin
-      Cmp.BeginModify;
+      Begin_Modify(Cmp);
       Cmp.NameOn := True;
-      Cmp.EndModify;
+      End_Modify(Cmp);
     end;
     Cmp := Iterator.NextPCBObject;
   end;
@@ -434,37 +620,43 @@ end;
 procedure Hide_Designators(SlkList: TObjectList);
 var
   Slk: IPCB_Text;
+  Cmp: IPCB_Component;
   i: Integer;
 begin
   For i := 0 to SlkList.Count - 1 do
   begin
     Slk := SlkList[i];
+    Cmp := Slk.Component;
 
-    Slk.BeginModify;
-    Slk.Component.ChangeNameAutoposition := eAutoPos_CenterCenter;
-    Slk.EndModify;
-
-    Slk.Component.BeginModify;
-    Slk.Component.NameOn := False;
-    Slk.Component.EndModify;
+    Begin_Modify(Cmp);
+    Begin_Modify(Slk);
+    Cmp.ChangeNameAutoposition := eAutoPos_CenterCenter;
+    Cmp.NameOn := False;
+    End_Modify(Slk);
+    End_Modify(Cmp);
   end;
 end;
 
 procedure Move_Silk_Over_Comp(SlkList: TObjectList);
 var
   Slk: IPCB_Text;
+  Cmp: IPCB_Component;
   i: Integer;
 begin
   For i := 0 to SlkList.Count - 1 do
   begin
     Slk := SlkList[i];
+    Cmp := Slk.Component;
 
-    Slk.BeginModify;
-    Slk.Component.ChangeNameAutoposition := eAutoPos_CenterCenter;
-    Slk.EndModify;
+    Begin_Modify(Cmp);
+    Begin_Modify(Slk);
+    Cmp.ChangeNameAutoposition := eAutoPos_CenterCenter;
+    End_Modify(Slk);
+    End_Modify(Cmp);
   end;
 end;
 
+// Put failed designators back exactly where they were before the run
 procedure Restore_Comp(SlkList: TObjectList);
 var
   Slk: IPCB_Text;
@@ -480,29 +672,25 @@ begin
     if _Index < 0 then
       Continue; // No stored properties for this designator
 
-    Slk.BeginModify;
+    Begin_Modify(Slk);
 
-    Slk.Rotation := TextProperites.ValueFromIndex[_Index];
+    Slk.Rotation := StrToInt(TextProperites.ValueFromIndex[_Index]);
 
     _Index := TextProperites.IndexOfName(Slk.Text + '.Width');
-    Slk.Width := TextProperites.ValueFromIndex[_Index];
+    Slk.Width := StrToInt(TextProperites.ValueFromIndex[_Index]);
 
     _Index := TextProperites.IndexOfName(Slk.Text + '.Size');
-    Slk.size := TextProperites.ValueFromIndex[_Index];
-
-    Slk.EndModify;
-
-    Slk.BeginModify;
+    Slk.Size := StrToInt(TextProperites.ValueFromIndex[_Index]);
 
     _Index := TextProperites.IndexOfName(Slk.Text + '.XLocation');
-    X := TextProperites.ValueFromIndex[_Index];
+    X := StrToInt(TextProperites.ValueFromIndex[_Index]);
 
     _Index := TextProperites.IndexOfName(Slk.Text + '.YLocation');
-    Y := TextProperites.ValueFromIndex[_Index];
+    Y := StrToInt(TextProperites.ValueFromIndex[_Index]);
 
     Slk.MoveToXY(X, Y);
 
-    Slk.EndModify;
+    End_Modify(Slk);
   end;
 end;
 
@@ -534,7 +722,6 @@ procedure AutoPosDeltaAdjust(autoPos: Integer; X_offset: Integer;
   Y_offset: Integer; Silk: IPCB_Text; Layer: TPCBString);
 var
   dx, dy, d: Integer;
-  XOrigin, YOrigin: Integer;
   flipx: Integer;
   R: Integer;
 begin
@@ -587,475 +774,280 @@ begin
     result := 360 - Rotation;
 end;
 
-procedure Rotation_MatchSilk2Comp(Silk: IPCB_Text);
-var
-  R: Integer; // Component Rotation
+// Horizontal (0) or vertical (90) text, mirrored correctly on the bottom side
+procedure Set_Text_Horizontal(Silk: IPCB_Text; Horizontal: Boolean);
 begin
-  R := Silk.Component.Rotation;
-
-  if (R = 0) or (R = 180) or (R = 360) then
-  begin
-    Silk.Rotation := MirrorBottomRotation(Silk, 0);
-  end
-  else if (R = 90) or (R = 270) then
-  begin
-    Silk.Rotation := MirrorBottomRotation(Silk, 90);
-  end;
-end;
-
-function CalculateHor(Component: IPCB_Component): Integer;
-var
-  CompIterator: IPCB_GroupIterator;
-  Primitive: IPCB_Primitive;
-  Pad: IPCB_Pad2;
-  Tekst: IPCB_Text;
-  OldRotation: Float;
-  DictionaryX: TStringList;
-  DictionaryY: TStringList;
-  Line: String;
-  Location: String;
-  Number: String;
-  i: Integer;
-  Indeks: Integer;
-  Num: Integer;
-  MaxX: Integer;
-  MaxY: Integer;
-  Rectangle: TCoordRect;
-  BoundRect: TCoordRect;
-  X1, Y1, X2, Y2: Integer;
-  X, Y: Integer;
-  Temp: Integer;
-  PadX: Integer;
-  PadY: Integer;
-  PadMaxX: Integer;
-  PadMinX: Integer;
-  PadMaxY: Integer;
-  PadMinY: Integer;
-begin
-  Indeks := DictionaryCache.IndexOfName(Component.Pattern);
-  if Indeks <> -1 then
-  begin
-    result := DictionaryCache.ValueFromIndex[Indeks];
-    Exit;
-  end;
-
-  OldRotation := Component.Rotation;
-
-  Component.BeginModify;
-  Component.Rotation := 0;
-  Component.EndModify;
-
-  CompIterator := Component.GroupIterator_Create;
-  CompIterator.AddFilter_ObjectSet(MkSet(ePadObject));
-
-  DictionaryX := TStringList.Create;
-  DictionaryY := TStringList.Create;
-
-  DictionaryX.NameValueSeparator := '=';
-  DictionaryY.NameValueSeparator := '=';
-
-  MaxX := 1;
-  MaxY := 1;
-
-  Pad := CompIterator.FirstPCBObject;
-
-  while (Pad <> nil) do
-  begin
-    // None ideal
-    PadX := IntToStr(Trunc(CoordToMMs(Pad.X) * 100));
-    PadY := IntToStr(Trunc(CoordToMMs(Pad.Y) * 100));
-
-    if DictionaryX.Count = 0 then
-    begin
-      PadMinX := Pad.X;
-      PadMaxX := Pad.X;
-      PadMinY := Pad.Y;
-      PadMaxY := Pad.Y;
-    end;
-
-    if PadMinX > Pad.X then
-      PadMinX := Pad.X;
-    if PadMaxX < Pad.X then
-      PadMaxX := Pad.X;
-    if PadMinY > Pad.Y then
-      PadMinY := Pad.Y;
-    if PadMaxY < Pad.Y then
-      PadMaxY := Pad.Y;
-
-    Indeks := DictionaryX.IndexOfName(PadX);
-
-    if Indeks = -1 then
-      DictionaryX.Add(PadX + '=1')
-    else
-    begin
-      Number := DictionaryX.ValueFromIndex[Indeks];
-      Num := StrToInt(Number) + 1;
-
-      if Num > MaxX then
-        MaxX := Num;
-
-      Number := IntToStr(Num);
-      DictionaryX.Put(Indeks, PadX + '=' + Number);
-    end;
-
-    Indeks := DictionaryY.IndexOfName(PadY);
-
-    if Indeks = -1 then
-      DictionaryY.Add(PadY + '=1')
-    else
-    begin
-      Number := DictionaryY.ValueFromIndex[Indeks];
-      Num := StrToInt(Number) + 1;
-
-      if Num > MaxY then
-        MaxY := Num;
-
-      Number := IntToStr(Num);
-      DictionaryY.Put(Indeks, PadY + '=' + Number);
-    end;
-
-    Pad := CompIterator.NextPCBObject;
-  end;
-  Component.GroupIterator_Destroy(CompIterator);
-
-  Component.BeginModify;
-  Component.Rotation := OldRotation;
-  Component.EndModify;
-
-  if MaxY > MaxX then
-  begin
-    // This is Horizontal component
-    result := 1;
-  end
-  else if MaxY < MaxX then
-  begin
-    // This is Vertical component
-    result := 0;
-  end
+  if Horizontal then
+    Silk.Rotation := MirrorBottomRotation(Silk, 0)
   else
-  begin
-    if (PadMaxX - PadMinX) > (PadMaxY - PadMinY) then
-      result := 1
-    else
-      result := 0;
-  end;
-  DictionaryCache.Add(Component.Pattern + '=' + IntToStr(result));
+    Silk.Rotation := MirrorBottomRotation(Silk, 90);
 end;
 
-function CalculateHor2(Component: IPCB_Component): Integer;
+procedure Rotation_MatchSilk2Comp(Silk: IPCB_Text);
+begin
+  Set_Text_Horizontal(Silk, Is_Rot_Horizontal(Silk.Component.Rotation));
+end;
+
+// Works out from the pad layout whether the designator should follow the
+// component rotation (1) or run perpendicular to it (0). Pads are measured in
+// the component's own frame with math, so the component is never rotated.
+// Mode 0 = Along Pins (longest row/column of pads)
+// Mode 1 = KLC Style (where the other pads sit relative to pin 1)
+function Get_Pad_Orientation(Component: IPCB_Component; Mode: Integer): Integer;
 var
   CompIterator: IPCB_GroupIterator;
-  Primitive: IPCB_Primitive;
-  Pad: IPCB_Pad2;
-  Tekst: IPCB_Text;
-  OldRotation: Float;
-  DictionaryX: TStringList;
-  DictionaryY: TStringList;
-  Line: String;
-  Location: String;
-  Number: String;
-  i: Integer;
-  Indeks: Integer;
-  Num: Integer;
-  MaxX: Integer;
-  MaxY: Integer;
-  Rectangle: TCoordRect;
-  BoundRect: TCoordRect;
-  X1, Y1, X2, Y2: Integer;
-  X, Y: Integer;
-  Temp: Integer;
-  PadX: Integer;
-  PadY: Integer;
-  PadMaxX: Integer;
-  PadMinX: Integer;
-  PadMaxY: Integer;
-  PadMinY: Integer;
-  Pad1X: Integer;
-  Pad1Y: Integer;
-  EPS: Integer;
+  Pad: IPCB_Pad;
+  DictionaryX, DictionaryY: TStringList;
+  CacheKey, Key: String;
+  Indeks, Num, MaxX, MaxY, Count: Integer;
+  Ang, c, s, rx, ry, lx, ly: Float;
+  PadMinX, PadMaxX, PadMinY, PadMaxY: Float;
+  Pad1X, Pad1Y, EPS: Float;
+  HasPad1: Boolean;
   Q1, Q2, Q3, Q4: Integer;
-  Count: Integer;
+  Pass: Integer;
 begin
-  Indeks := DictionaryCache.IndexOfName(Component.Pattern);
+  // Bottom side footprints are mirrored, which matters for the pin 1 method
+  CacheKey := Component.Pattern + '|' + IntToStr(Mode) + '|' +
+    IntToStr(Component.Layer);
+  Indeks := DictionaryCache.IndexOfName(CacheKey);
   if Indeks <> -1 then
   begin
-    result := DictionaryCache.ValueFromIndex[Indeks];
+    result := StrToInt(DictionaryCache.ValueFromIndex[Indeks]);
     Exit;
   end;
 
-  OldRotation := Component.Rotation;
-
-  Component.BeginModify;
-  Component.Rotation := 0;
-  Component.EndModify;
-
-  CompIterator := Component.GroupIterator_Create;
-  CompIterator.AddFilter_ObjectSet(MkSet(ePadObject));
+  Ang := -Component.Rotation * 3.14159265358979 / 180;
+  c := Cos(Ang);
+  s := Sin(Ang);
+  EPS := MMsToCoord(0.01);
 
   DictionaryX := TStringList.Create;
   DictionaryY := TStringList.Create;
-
   DictionaryX.NameValueSeparator := '=';
   DictionaryY.NameValueSeparator := '=';
 
   MaxX := 1;
   MaxY := 1;
-
   Count := 0;
-  Pad := CompIterator.FirstPCBObject;
-
-  while (Pad <> nil) do
-  begin
-    if (Pad.Name = '1') then
-    begin
-      Pad1X := Pad.X;
-      Pad1Y := Pad.Y;
-    end;
-
-    Count := Count + 1;
-    Pad := CompIterator.NextPCBObject;
-  end;
-
-  Pad := CompIterator.FirstPCBObject;
+  HasPad1 := False;
   Q1 := 0;
   Q2 := 0;
   Q3 := 0;
   Q4 := 0;
 
-  EPS := MMsToCoord(0.01);
-  while (Pad <> nil) do
+  // Pass 0 finds pin 1 and the pad extents; pass 1 counts rows/quadrants
+  For Pass := 0 to 1 do
   begin
-    if (Pad.Name <> '1') then
+    CompIterator := Component.GroupIterator_Create;
+    CompIterator.AddFilter_ObjectSet(MkSet(ePadObject));
+    Pad := CompIterator.FirstPCBObject;
+    while (Pad <> nil) do
     begin
-      if (Pad.X - Pad1X < EPS) and (Pad.Y - Pad1Y > -EPS) then
-        Q1 := Q1 + 1;
-      if (Pad.X - Pad1X > -EPS) and (Pad.Y - Pad1Y > -EPS) then
-        Q2 := Q2 + 1;
-      if (Pad.X - Pad1X > -EPS) and (Pad.Y - Pad1Y < EPS) then
-        Q3 := Q3 + 1;
-      if (Pad.X - Pad1X < EPS) and (Pad.Y - Pad1Y < EPS) then
-        Q4 := Q4 + 1;
+      rx := Pad.X - Component.X;
+      ry := Pad.Y - Component.Y;
+      lx := (rx * c) - (ry * s);
+      ly := (rx * s) + (ry * c);
+
+      if Pass = 0 then
+      begin
+        if Count = 0 then
+        begin
+          PadMinX := lx;
+          PadMaxX := lx;
+          PadMinY := ly;
+          PadMaxY := ly;
+        end;
+        if lx < PadMinX then
+          PadMinX := lx;
+        if lx > PadMaxX then
+          PadMaxX := lx;
+        if ly < PadMinY then
+          PadMinY := ly;
+        if ly > PadMaxY then
+          PadMaxY := ly;
+        if Pad.Name = '1' then
+        begin
+          Pad1X := lx;
+          Pad1Y := ly;
+          HasPad1 := True;
+        end;
+        Inc(Count);
+      end
+      else
+      begin
+        // Pads sharing an X (a column) / a Y (a row), to 0.01 mm
+        Key := IntToStr(Round(lx / EPS));
+        Indeks := DictionaryX.IndexOfName(Key);
+        if Indeks = -1 then
+          DictionaryX.Add(Key + '=1')
+        else
+        begin
+          Num := StrToInt(DictionaryX.ValueFromIndex[Indeks]) + 1;
+          if Num > MaxX then
+            MaxX := Num;
+          DictionaryX.Put(Indeks, Key + '=' + IntToStr(Num));
+        end;
+
+        Key := IntToStr(Round(ly / EPS));
+        Indeks := DictionaryY.IndexOfName(Key);
+        if Indeks = -1 then
+          DictionaryY.Add(Key + '=1')
+        else
+        begin
+          Num := StrToInt(DictionaryY.ValueFromIndex[Indeks]) + 1;
+          if Num > MaxY then
+            MaxY := Num;
+          DictionaryY.Put(Indeks, Key + '=' + IntToStr(Num));
+        end;
+
+        if HasPad1 and (Pad.Name <> '1') then
+        begin
+          if (lx - Pad1X < EPS) and (ly - Pad1Y > -EPS) then
+            Q1 := Q1 + 1;
+          if (lx - Pad1X > -EPS) and (ly - Pad1Y > -EPS) then
+            Q2 := Q2 + 1;
+          if (lx - Pad1X > -EPS) and (ly - Pad1Y < EPS) then
+            Q3 := Q3 + 1;
+          if (lx - Pad1X < EPS) and (ly - Pad1Y < EPS) then
+            Q4 := Q4 + 1;
+        end;
+      end;
+
+      Pad := CompIterator.NextPCBObject;
     end;
-
-    // None ideal
-    PadX := IntToStr(Trunc(CoordToMMs(Pad.X) * 100));
-    PadY := IntToStr(Trunc(CoordToMMs(Pad.Y) * 100));
-
-    if DictionaryX.Count = 0 then
-    begin
-      PadMinX := Pad.X;
-      PadMaxX := Pad.X;
-      PadMinY := Pad.Y;
-      PadMaxY := Pad.Y;
-    end;
-
-    if PadMinX > Pad.X then
-      PadMinX := Pad.X;
-    if PadMaxX < Pad.X then
-      PadMaxX := Pad.X;
-    if PadMinY > Pad.Y then
-      PadMinY := Pad.Y;
-    if PadMaxY < Pad.Y then
-      PadMaxY := Pad.Y;
-
-    Indeks := DictionaryX.IndexOfName(PadX);
-
-    if Indeks = -1 then
-      DictionaryX.Add(PadX + '=1')
-    else
-    begin
-      Number := DictionaryX.ValueFromIndex[Indeks];
-      Num := StrToInt(Number) + 1;
-
-      if Num > MaxX then
-        MaxX := Num;
-
-      Number := IntToStr(Num);
-      DictionaryX.Put(Indeks, PadX + '=' + Number);
-    end;
-
-    Indeks := DictionaryY.IndexOfName(PadY);
-
-    if Indeks = -1 then
-      DictionaryY.Add(PadY + '=1')
-    else
-    begin
-      Number := DictionaryY.ValueFromIndex[Indeks];
-      Num := StrToInt(Number) + 1;
-
-      if Num > MaxY then
-        MaxY := Num;
-
-      Number := IntToStr(Num);
-      DictionaryY.Put(Indeks, PadY + '=' + Number);
-    end;
-
-    Pad := CompIterator.NextPCBObject;
+    Component.GroupIterator_Destroy(CompIterator);
   end;
-  Component.GroupIterator_Destroy(CompIterator);
 
-  Component.BeginModify;
-  Component.Rotation := OldRotation;
-  Component.EndModify;
+  DictionaryX.Free;
+  DictionaryY.Free;
 
-  if (Q1 = 0) and (Q2 > 0) and (Q3 > 0) and (Q4 >= 0) then
-  begin
-    result := 1;
-  end;
-  if (Q2 = 0) and (Q1 >= 0) and (Q3 > 0) and (Q4 > 0) then
-  begin
+  // Default: along the longer pad extent (also used for 2-pad parts)
+  if Count < 2 then
+    result := 1
+  else if (PadMaxX - PadMinX) > (PadMaxY - PadMinY) then
+    result := 1
+  else
     result := 0;
-  end;
-  if (Q3 = 0) and (Q1 > 0) and (Q2 >= 0) and (Q4 > 0) then
-  begin
-    result := 1;
-  end;
-  if (Q4 = 0) and (Q1 > 0) and (Q2 > 0) and (Q3 >= 0) then
-  begin
-    result := 0;
-  end;
 
-  if (Q1 < Q4) and (Q2 < Q3) and (Q1 > 0) and (Q2 > 0) then
+  if (Mode = 0) and (Count >= 2) then
   begin
-    result := 1;
-  end;
-  if (Q2 < Q1) and (Q3 < Q4) and (Q2 > 0) and (Q3 > 0) then
+    if MaxY > MaxX then
+      result := 1 // More pads in a row: horizontal part
+    else if MaxY < MaxX then
+      result := 0; // More pads in a column: vertical part
+  end
+  else if (Mode = 1) and HasPad1 and (Count > 2) then
   begin
-    result := 0;
-  end;
-  if (Q3 < Q2) and (Q4 < Q1) and (Q3 > 0) and (Q4 > 0) then
-  begin
-    result := 1;
-  end;
-  if (Q4 < Q3) and (Q1 < Q2) and (Q4 > 0) and (Q1 > 0) then
-  begin
-    result := 0;
-  end;
+    if (Q1 = 0) and (Q2 > 0) and (Q3 > 0) then
+      result := 1;
+    if (Q2 = 0) and (Q3 > 0) and (Q4 > 0) then
+      result := 0;
+    if (Q3 = 0) and (Q1 > 0) and (Q4 > 0) then
+      result := 1;
+    if (Q4 = 0) and (Q1 > 0) and (Q2 > 0) then
+      result := 0;
 
-  if (Count = 2) then
-  begin
-    if (PadMaxX - PadMinX) > (PadMaxY - PadMinY) then
-      result := 1
-    else
+    if (Q1 < Q4) and (Q2 < Q3) and (Q1 > 0) and (Q2 > 0) then
+      result := 1;
+    if (Q2 < Q1) and (Q3 < Q4) and (Q2 > 0) and (Q3 > 0) then
+      result := 0;
+    if (Q3 < Q2) and (Q4 < Q1) and (Q3 > 0) and (Q4 > 0) then
+      result := 1;
+    if (Q4 < Q3) and (Q1 < Q2) and (Q4 > 0) and (Q1 > 0) then
       result := 0;
   end;
-  DictionaryCache.Add(Component.Pattern + '=' + IntToStr(result));
+
+  DictionaryCache.Add(CacheKey + '=' + IntToStr(result));
 end;
 
-procedure Rotation_Silk(Silk: IPCB_Text; SilkscreenHor: Integer;
-  NameAutoPosition: Integer);
-var
-  R: Integer; // Component Rotation
+// Orientation hint for the rotation strategies that look at the pads
+function Get_Orientation_Hint(Component: IPCB_Component): Integer;
 begin
-  Case RotationStrategy of
-    0:
-      begin
-        if (Silk.Component.Rotation = 0) or (Silk.Component.Rotation = 180) or
-          (Silk.Component.Rotation = 360) then
-          Silk.Rotation := MirrorBottomRotation(Silk, 0)
-        else if (Silk.Component.Rotation = 90) or (Silk.Component.Rotation = 270)
-        then
-          Silk.Rotation := MirrorBottomRotation(Silk, 90);
-      end;
-    1:
-      begin
-        Silk.Rotation := MirrorBottomRotation(Silk, 0);
-      end;
-    2:
-      begin
-        Case NameAutoPosition of
-          eAutoPos_CenterRight:
-            Silk.Rotation := MirrorBottomRotation(Silk, 90);
-          eAutoPos_TopCenter:
-            Silk.Rotation := MirrorBottomRotation(Silk, 0);
-          eAutoPos_CenterLeft:
-            Silk.Rotation := MirrorBottomRotation(Silk, 90);
-          eAutoPos_BottomCenter:
-            Silk.Rotation := MirrorBottomRotation(Silk, 0);
-          eAutoPos_TopLeft:
-            Silk.Rotation := MirrorBottomRotation(Silk, 0);
-          eAutoPos_TopRight:
-            Silk.Rotation := MirrorBottomRotation(Silk, 0);
-          eAutoPos_BottomLeft:
-            Silk.Rotation := MirrorBottomRotation(Silk, 0);
-          eAutoPos_BottomRight:
-            Silk.Rotation := MirrorBottomRotation(Silk, 0);
-        end;
-      end;
-    3:
-      begin
-        if (Silk.Component.BoundingRectangle.Right -
-          Silk.Component.BoundingRectangle.Left) >
-          (Silk.Component.BoundingRectangle.Top -
-          Silk.Component.BoundingRectangle.Bottom) then
-          Silk.Rotation := MirrorBottomRotation(Silk, 0)
-        else
-          Silk.Rotation := MirrorBottomRotation(Silk, 90);
-      end;
-    4:
-      begin
-        if (SilkscreenHor = 1) then
-        begin
-          if (Silk.Component.Rotation = 0) or (Silk.Component.Rotation = 180) or
-            (Silk.Component.Rotation = 360) then
-            Silk.Rotation := MirrorBottomRotation(Silk, 0)
-          else if (Silk.Component.Rotation = 90) or
-            (Silk.Component.Rotation = 270) then
-            Silk.Rotation := MirrorBottomRotation(Silk, 90);
-        end
-        else
-        begin
-          if (Silk.Component.Rotation = 0) or (Silk.Component.Rotation = 180) or
-            (Silk.Component.Rotation = 360) then
-            Silk.Rotation := MirrorBottomRotation(Silk, 90)
-          else if (Silk.Component.Rotation = 90) or
-            (Silk.Component.Rotation = 270) then
-            Silk.Rotation := MirrorBottomRotation(Silk, 0);
-        end;
-      end;
-    5:
-      begin
-        if (SilkscreenHor = 1) then
-        begin
-          if (Silk.Component.Rotation = 0) or (Silk.Component.Rotation = 180) or
-            (Silk.Component.Rotation = 360) then
-            Silk.Rotation := MirrorBottomRotation(Silk, 0)
-          else if (Silk.Component.Rotation = 90) or
-            (Silk.Component.Rotation = 270) then
-            Silk.Rotation := MirrorBottomRotation(Silk, 90);
-        end
-        else
-        begin
-          if (Silk.Component.Rotation = 0) or (Silk.Component.Rotation = 180) or
-            (Silk.Component.Rotation = 360) then
-            Silk.Rotation := MirrorBottomRotation(Silk, 90)
-          else if (Silk.Component.Rotation = 90) or
-            (Silk.Component.Rotation = 270) then
-            Silk.Rotation := MirrorBottomRotation(Silk, 0);
-        end;
-      end;
-  end;
+  if RotationStrategy = 4 then
+    result := Get_Pad_Orientation(Component, 0)
+  else if RotationStrategy = 5 then
+    result := Get_Pad_Orientation(Component, 1)
+  else
+    result := -1;
 end;
 
-// Try to place one designator. Obstacles are cached once, candidate positions
-// (autoposition x offset grid x shrinking size x optional altered rotation) are
-// tested in memory, and only the winning position is committed with undo support.
-function Place_Silkscreen(Silkscreen: IPCB_Text; MaxOffset: Integer): Boolean;
-const
-  OFFSET_DELTA = 5;
-  // [mils] Silkscreen placement will move the position around by this delta
-  MIN_SILK_SIZE = 30; // [mils]
-  ABS_MIN_SILK_SIZE = 25; // [mils]
-  SILK_SIZE_DELTA = 5;
-  // [mils] Decrement silkscreen size by this value if not placed
+// Set the text rotation for one autoposition using the selected strategy.
+// Altered = 1 turns the result by 90 degrees.
+procedure Rotation_Silk(Silk: IPCB_Text; SilkscreenHor: Integer;
+  NameAutoPosition: Integer; Altered: Integer);
 var
+  Horizontal: Boolean;
+  CmpHor: Boolean;
+  Rect: TCoordRect;
+begin
+  CmpHor := Is_Rot_Horizontal(Silk.Component.Rotation);
+
+  if RotationStrategy = 1 then // Horizontal Rotation
+    Horizontal := True
+  else if RotationStrategy = 2 then // Along Side: vertical left/right of part
+    Horizontal := not((NameAutoPosition = eAutoPos_CenterRight) or
+      (NameAutoPosition = eAutoPos_CenterLeft))
+  else if RotationStrategy = 3 then // Along Axel: along the long side
+  begin
+    // Bounding box without the designator (it may be parked far away)
+    Rect := Get_Obj_Rect(Silk.Component);
+    Horizontal := (Rect.Right - Rect.Left) > (Rect.Top - Rect.Bottom);
+  end
+  else if (RotationStrategy = 4) or (RotationStrategy = 5) then
+  begin
+    // Along Pins / KLC Style: follow or cross the component rotation
+    if SilkscreenHor = 1 then
+      Horizontal := CmpHor
+    else
+      Horizontal := not CmpHor;
+  end
+  else // 0: Component Rotation
+    Horizontal := CmpHor;
+
+  if Altered = 1 then
+    Horizontal := not Horizontal;
+
+  Set_Text_Horizontal(Silk, Horizontal);
+end;
+
+// Leave an unplaced designator outside the board at its normal size
+procedure Park_Failed(Silkscreen: IPCB_Text);
+var
+  Cmp: IPCB_Component;
+begin
+  Cmp := Silkscreen.Component;
+  Begin_Modify(Cmp);
+  Begin_Modify(Silkscreen);
+
+  Apply_Size(Silkscreen, Start_Size(Silkscreen));
+  Rotation_MatchSilk2Comp(Silkscreen);
+  Cmp.ChangeNameAutoposition := eAutoPos_Manual;
+  Silkscreen.MoveToXY(ParkX, ParkY);
+
+  End_Modify(Silkscreen);
+  End_Modify(Cmp);
+end;
+
+// The placement engine used by every pass.
+//   RotFrom..RotTo: 0 = rotation from the strategy, 1 = turned 90 degrees
+//   Radius/StepMils: ring grid searched around each enabled autoposition
+//   AmbigMode: what to do with spots closer to another component
+// For each rotation and (shrinking) text size, all clear candidates are
+// scored and the best one is committed. Trial moves are raw; only the final
+// position is recorded for undo.
+function Place_Designator(Silkscreen: IPCB_Text; RotFrom: Integer;
+  RotTo: Integer; Radius: Integer; StepMils: Integer;
+  AmbigMode: Integer): Boolean;
+var
+  Cmp: IPCB_Component;
   NextAutoP: Integer;
-  xinc, yinc, xoff, yoff: Integer;
+  r, xoff, yoff, i, b: Integer;
+  Dist2, Score, Penalty: Integer;
+  BestScore, BestB, BestXoff, BestYoff: Integer;
   dx, dy: TCoord;
   CandL, CandB, CandR, CandT: TCoord;
-  ChosenIdx: Integer;
-  SlkSize: Integer;
-  i, b: Integer;
+  SizeC: TCoord;
   SilkscreenHor: Integer;
   AlteredRotation: Integer;
   Rect: TCoordRect;
@@ -1064,33 +1056,13 @@ var
   CompLayerName: TPCBString;
 begin
   result := False;
+  Cmp := Silkscreen.Component;
 
-  // Skip hidden silkscreen
-  if Silkscreen.IsHidden then
-  begin
-    result := True;
-    Exit;
-  end;
+  SilkscreenHor := Get_Orientation_Hint(Cmp);
+  CompLayerName := Layer2String(Cmp.Layer);
 
-  if RotationStrategy = 4 then
-    SilkscreenHor := CalculateHor(Silkscreen.Component)
-  else if RotationStrategy = 5 then
-    SilkscreenHor := CalculateHor2(Silkscreen.Component)
-  else
-    SilkscreenHor := -1;
-
-  CompLayerName := Layer2String(Silkscreen.Component.Layer);
-
-  // Set the initial (largest) silkscreen size before measuring the search region
-  SlkSize := Get_Silk_Size(Silkscreen, MIN_SILK_SIZE);
-  if SilkscreenIsFixedSize then
-    Silkscreen.size := SilkscreenFixedSize
-  else
-    Silkscreen.size := MilsToCoord(SlkSize);
-  if SilkscreenIsFixedWidth then
-    Silkscreen.Width := SilkscreenFixedWidth
-  else
-    Silkscreen.Width := 2 * (Silkscreen.size / 10);
+  // Largest size first, to measure the search region
+  Apply_Size(Silkscreen, Start_Size(Silkscreen));
 
   // Cache all obstacles that any candidate position could possibly touch
   Rect := Get_Obj_Rect(Silkscreen);
@@ -1098,31 +1070,21 @@ begin
   if (Rect.Top - Rect.Bottom) > MaxDim then
     MaxDim := Rect.Top - Rect.Bottom;
   RegionExpansion := MaxDim + SilkscreenPositionDelta +
-    MilsToCoord((MaxOffset * OFFSET_DELTA) + 20);
-  CmpRect := Get_Obj_Rect(Silkscreen.Component);
+    MilsToCoord((Radius * StepMils) + 20);
+  CmpRect := Get_Obj_Rect(Cmp);
   Build_Obstacle_Cache(Silkscreen, CmpRect.Left - RegionExpansion,
     CmpRect.Bottom - RegionExpansion, CmpRect.Right + RegionExpansion,
     CmpRect.Top + RegionExpansion);
 
-  For AlteredRotation := 0 to TryAlteredRotation do
+  For AlteredRotation := RotFrom to RotTo do
   begin
-    // Reset silkscreen size for this rotation attempt
-    SlkSize := Get_Silk_Size(Silkscreen, MIN_SILK_SIZE);
-    if SilkscreenIsFixedSize then
-      Silkscreen.size := SilkscreenFixedSize
-    else
-      Silkscreen.size := MilsToCoord(SlkSize);
-    if SilkscreenIsFixedWidth then
-      Silkscreen.Width := SilkscreenFixedWidth
-    else
-      Silkscreen.Width := 2 * (Silkscreen.size / 10);
+    SizeC := Start_Size(Silkscreen);
 
-    // If not placed, reduce silkscreen size
-    while (CoordToMils(Silkscreen.size) >= ABS_MIN_SILK_SIZE) or
-      (SilkscreenIsFixedSize) do
+    while True do
     begin
-      // Compute the base rectangle/anchor once per enabled autoposition. These
-      // trial moves are raw (no BeginModify) since they are discarded anyway.
+      Apply_Size(Silkscreen, SizeC);
+
+      // Base rectangle/anchor once per enabled autoposition
       BaseL.Clear;
       BaseB.Clear;
       BaseR.Clear;
@@ -1137,11 +1099,8 @@ begin
 
         NextAutoP := StrToAutoPos(FormCheckListBox1.Items[i]);
 
-        Rotation_Silk(Silkscreen, SilkscreenHor, NextAutoP);
-        if AlteredRotation = 1 then
-          Silkscreen.Rotation := 90 - Silkscreen.Rotation;
-
-        Silkscreen.Component.ChangeNameAutoposition := NextAutoP;
+        Rotation_Silk(Silkscreen, SilkscreenHor, NextAutoP, AlteredRotation);
+        Cmp.ChangeNameAutoposition := NextAutoP;
         AutoPosDeltaAdjust(NextAutoP, 0, 0, Silkscreen, CompLayerName);
 
         Rect := Get_Obj_Rect(Silkscreen);
@@ -1154,116 +1113,119 @@ begin
         BaseY.Add(IntToStr(Silkscreen.YLocation));
       end;
 
-      // Walk the offset grid; offsets are pure translations of the base rects,
-      // so each candidate is tested without touching the board.
-      xoff := 0;
-      For xinc := 0 to MaxOffset do
+      // Scan rings outward. Every penalty is >= 0, so once the ring's
+      // distance alone is worse than the best score, nothing further out
+      // can win and the search stops.
+      BestScore := -1;
+      BestB := -1;
+      BestXoff := 0;
+      BestYoff := 0;
+      For r := 0 to Radius do
       begin
-        yoff := 0;
-        For yinc := 0 to MaxOffset do
+        if (BestScore >= 0) and ((r * r * StepMils * StepMils) >= BestScore)
+        then
+          Break;
+
+        For xoff := -r to r do
         begin
-          dx := MilsToCoord(xoff * OFFSET_DELTA);
-          dy := MilsToCoord(yoff * OFFSET_DELTA);
-
-          For b := 0 to BaseIdx.Count - 1 do
+          For yoff := -r to r do
           begin
-            // StrToInt returns clean signed integers, safe to add +/- offsets
-            CandL := StrToInt(BaseL.Get(b)) + dx;
-            CandB := StrToInt(BaseB.Get(b)) + dy;
-            CandR := StrToInt(BaseR.Get(b)) + dx;
-            CandT := StrToInt(BaseT.Get(b)) + dy;
+            // Only the perimeter of ring r; inner cells were already tested
+            if (Abs(xoff) <> r) and (Abs(yoff) <> r) then
+              Continue;
 
-            if Candidate_Is_Clear(CandL, CandB, CandR, CandT) then
+            Dist2 := ((xoff * xoff) + (yoff * yoff)) * StepMils * StepMils;
+            if (BestScore >= 0) and (Dist2 >= BestScore) then
+              Continue;
+
+            dx := MilsToCoord(xoff * StepMils);
+            dy := MilsToCoord(yoff * StepMils);
+
+            For b := 0 to BaseIdx.Count - 1 do
             begin
-              // PLACED: commit the winning position with proper bracketing
-              ChosenIdx := StrToInt(BaseIdx.Get(b));
-              NextAutoP := StrToAutoPos(FormCheckListBox1.Items[ChosenIdx]);
+              Score := Dist2 + (b * ORDER_WEIGHT);
+              // Later positions only score worse at the same offset
+              if (BestScore >= 0) and (Score >= BestScore) then
+                Break;
 
-              Silkscreen.BeginModify;
+              // StrToInt returns clean signed integers, safe to add +/- offsets
+              CandL := StrToInt(BaseL.Get(b)) + dx;
+              CandB := StrToInt(BaseB.Get(b)) + dy;
+              CandR := StrToInt(BaseR.Get(b)) + dx;
+              CandT := StrToInt(BaseT.Get(b)) + dy;
 
-              Rotation_Silk(Silkscreen, SilkscreenHor, NextAutoP);
-              if AlteredRotation = 1 then
-                Silkscreen.Rotation := 90 - Silkscreen.Rotation;
+              if not Candidate_Is_Clear(CandL, CandB, CandR, CandT) then
+                Continue;
 
-              Silkscreen.Component.ChangeNameAutoposition := NextAutoP;
-              Silkscreen.MoveToXY(StrToInt(BaseX.Get(b)) + dx,
-                StrToInt(BaseY.Get(b)) + dy);
+              Penalty := Candidate_Penalty(CandL, CandB, CandR, CandT,
+                AmbigMode);
+              if Penalty < 0 then
+                Continue;
 
-              Silkscreen.EndModify;
-
-              result := True;
-              Exit;
+              Score := Score + Penalty;
+              if (BestScore < 0) or (Score < BestScore) then
+              begin
+                BestScore := Score;
+                BestB := b;
+                BestXoff := xoff;
+                BestYoff := yoff;
+              end;
             end;
           end;
-
-          yoff := yoff * -1; // Toggle sign
-          if yoff >= 0 then
-            yoff := yoff + 1; // Toggle increment
         end;
+      end;
 
-        xoff := xoff * -1; // Toggle sign
-        if xoff >= 0 then
-          xoff := xoff + 1; // Toggle increment
+      if BestB >= 0 then
+      begin
+        // PLACED: commit the best position, recorded for undo
+        NextAutoP := StrToAutoPos(FormCheckListBox1.Items
+          [StrToInt(BaseIdx.Get(BestB))]);
+        dx := MilsToCoord(BestXoff * StepMils);
+        dy := MilsToCoord(BestYoff * StepMils);
+
+        Begin_Modify(Cmp);
+        Begin_Modify(Silkscreen);
+
+        Apply_Size(Silkscreen, SizeC);
+        Rotation_Silk(Silkscreen, SilkscreenHor, NextAutoP, AlteredRotation);
+        Cmp.ChangeNameAutoposition := NextAutoP;
+        Silkscreen.MoveToXY(StrToInt(BaseX.Get(BestB)) + dx,
+          StrToInt(BaseY.Get(BestB)) + dy);
+
+        End_Modify(Silkscreen);
+        End_Modify(Cmp);
+
+        result := True;
+        Exit;
       end;
 
       if SilkscreenIsFixedSize then
         Break;
-
-      if (CoordToMils(Silkscreen.size) - SILK_SIZE_DELTA) < ABS_MIN_SILK_SIZE
-      then
+      if (CoordToMils(SizeC) - SILK_SIZE_DELTA) < ABS_MIN_SILK_SIZE then
         Break;
 
-      // No placement found, try reducing silkscreen size
-      Silkscreen.size := Silkscreen.size - MilsToCoord(SILK_SIZE_DELTA);
-      if SilkscreenIsFixedWidth then
-        Silkscreen.Width := SilkscreenFixedWidth
-      else
-        Silkscreen.Width := Int(2 * (Silkscreen.size / 10) - 10000);
-      // Width needs to change relative to size
+      // No placement found, try a smaller text size
+      SizeC := SizeC - MilsToCoord(SILK_SIZE_DELTA);
     end;
   end;
 
   // Not placed: reset size and park the designator off the board
-  Silkscreen.BeginModify;
-
-  SlkSize := Get_Silk_Size(Silkscreen, MIN_SILK_SIZE);
-  if SilkscreenIsFixedSize then
-    Silkscreen.size := SilkscreenFixedSize
-  else
-    Silkscreen.size := MilsToCoord(SlkSize);
-  if SilkscreenIsFixedWidth then
-    Silkscreen.Width := SilkscreenFixedWidth
-  else
-    Silkscreen.Width := 2 * (Silkscreen.size / 10);
-
-  Rotation_MatchSilk2Comp(Silkscreen);
-
-  Silkscreen.EndModify;
-
-  Silkscreen.BeginModify;
-
-  Silkscreen.Component.ChangeNameAutoposition := eAutoPos_Manual;
-
-  Silkscreen.MoveToXY(Board.XOrigin - 1000000, Board.YOrigin + 1000000);
-
-  Silkscreen.EndModify;
+  Park_Failed(Silkscreen);
 end;
 
-// Second chance for failed designators: flip rotation on squarish components,
-// then retry anything left with a wider offset search grid. Designators that get
-// placed here are NOT added to StillFailed, so later steps leave them alone.
-function Retry_Failed(SlkList: TObjectList; StillFailed: TObjectList;
-  FirstPassOffset: Integer): Integer;
+// Second chance for failed designators: on squarish components try the
+// turned rotation (if the first pass did not already), then retry anything
+// left with a wider offset grid. Designators placed here are NOT added to
+// StillFailed, so later steps leave them alone.
+function Retry_Failed(SlkList: TObjectList; StillFailed: TObjectList): Integer;
 const
   MAX_RATIO = 1.2;
   // Component is almost square, so we are safe to try a different rotation
-  EXTENDED_OFFSET_CNT = 8; // Wider offset grid (+/- 40 mil) for stubborn parts
 var
   Slk: IPCB_Text;
   Rect: TCoordRect;
   i, L, w: Integer;
   PlaceCnt: Integer;
-  Rotation: Integer;
   Placed: Boolean;
 begin
   PlaceCnt := 0;
@@ -1284,25 +1246,14 @@ begin
 
     // Silk rotations that don't match component rotations don't look right, but
     // this is less of a concern with more square components
-    if (L > 0) and ((w / L) <= MAX_RATIO) then
-    begin
-      Rotation := Slk.Rotation;
-      if (Rotation = 0) or (Rotation = 180) or (Rotation = 360) then
-        Slk.Rotation := MirrorBottomRotation(Slk, 90)
-      else if (Rotation = 90) or (Rotation = 270) then
-        Slk.Rotation := MirrorBottomRotation(Slk, 0)
-      else
-        Slk.Rotation := Slk.Component.Rotation;
-
-      if Place_Silkscreen(Slk, FirstPassOffset) then
-        Placed := True
-      else
-        Slk.Rotation := Rotation; // Reset Original Rotation
-    end;
+    if (TryAlteredRotation = 0) and (L > 0) and ((w / L) <= MAX_RATIO) then
+      Placed := Place_Designator(Slk, 1, 1, PASS1_RADIUS, PASS1_STEP,
+        AMBIG_REJECT);
 
     // Still not placed: widen the offset search grid
     if not Placed then
-      Placed := Place_Silkscreen(Slk, EXTENDED_OFFSET_CNT);
+      Placed := Place_Designator(Slk, 0, TryAlteredRotation, RETRY_RADIUS,
+        RETRY_STEP, AMBIG_REJECT);
 
     if Placed then
       Inc(PlaceCnt)
@@ -1310,237 +1261,6 @@ begin
       StillFailed.Add(Slk);
   end;
   result := PlaceCnt;
-end;
-
-// 2nd pass "wiggle" search: scan an expanding ring grid around every enabled
-// autoposition (both rotations) and take the clear spot CLOSEST to its ideal
-// position, so the wide search does not wander further than it has to.
-function Wiggle_Place(Silkscreen: IPCB_Text): Boolean;
-const
-  WIGGLE_RADIUS_MILS = 100; // How far the grid extends from each base position
-  WIGGLE_STEP_MILS = 10; // Grid pitch; coarser than the first pass offsets
-  MIN_SILK_SIZE = 30; // [mils]
-  ABS_MIN_SILK_SIZE = 25; // [mils]
-  SILK_SIZE_DELTA = 5; // [mils]
-var
-  NextAutoP: Integer;
-  r, xoff, yoff: Integer;
-  WigSteps, Dist2: Integer;
-  BestScore, BestB, BestXoff, BestYoff: Integer;
-  dx, dy: TCoord;
-  CandL, CandB, CandR, CandT: TCoord;
-  ChosenIdx: Integer;
-  SlkSize: Integer;
-  i, b: Integer;
-  SilkscreenHor: Integer;
-  AlteredRotation: Integer;
-  Rect: TCoordRect;
-  CmpRect: TCoordRect;
-  MaxDim, RegionExpansion: TCoord;
-  CompLayerName: TPCBString;
-begin
-  result := False;
-
-  if Silkscreen.IsHidden then
-  begin
-    result := True;
-    Exit;
-  end;
-
-  if RotationStrategy = 4 then
-    SilkscreenHor := CalculateHor(Silkscreen.Component)
-  else if RotationStrategy = 5 then
-    SilkscreenHor := CalculateHor2(Silkscreen.Component)
-  else
-    SilkscreenHor := -1;
-
-  CompLayerName := Layer2String(Silkscreen.Component.Layer);
-  WigSteps := WIGGLE_RADIUS_MILS div WIGGLE_STEP_MILS;
-
-  // Set the initial (largest) silkscreen size before measuring the search region
-  SlkSize := Get_Silk_Size(Silkscreen, MIN_SILK_SIZE);
-  if SilkscreenIsFixedSize then
-    Silkscreen.size := SilkscreenFixedSize
-  else
-    Silkscreen.size := MilsToCoord(SlkSize);
-  if SilkscreenIsFixedWidth then
-    Silkscreen.Width := SilkscreenFixedWidth
-  else
-    Silkscreen.Width := 2 * (Silkscreen.size / 10);
-
-  // Cache all obstacles the wiggle radius could possibly reach
-  Rect := Get_Obj_Rect(Silkscreen);
-  MaxDim := Rect.Right - Rect.Left;
-  if (Rect.Top - Rect.Bottom) > MaxDim then
-    MaxDim := Rect.Top - Rect.Bottom;
-  RegionExpansion := MaxDim + SilkscreenPositionDelta +
-    MilsToCoord(WIGGLE_RADIUS_MILS + 20);
-  CmpRect := Get_Obj_Rect(Silkscreen.Component);
-  Build_Obstacle_Cache(Silkscreen, CmpRect.Left - RegionExpansion,
-    CmpRect.Bottom - RegionExpansion, CmpRect.Right + RegionExpansion,
-    CmpRect.Top + RegionExpansion);
-
-  // Last-chance pass: always try the normal and the 90-flipped rotation
-  For AlteredRotation := 0 to 1 do
-  begin
-    // Reset silkscreen size for this rotation attempt
-    SlkSize := Get_Silk_Size(Silkscreen, MIN_SILK_SIZE);
-    if SilkscreenIsFixedSize then
-      Silkscreen.size := SilkscreenFixedSize
-    else
-      Silkscreen.size := MilsToCoord(SlkSize);
-    if SilkscreenIsFixedWidth then
-      Silkscreen.Width := SilkscreenFixedWidth
-    else
-      Silkscreen.Width := 2 * (Silkscreen.size / 10);
-
-    while (CoordToMils(Silkscreen.size) >= ABS_MIN_SILK_SIZE) or
-      (SilkscreenIsFixedSize) do
-    begin
-      // Base rectangle for every enabled autoposition
-      BaseL.Clear;
-      BaseB.Clear;
-      BaseR.Clear;
-      BaseT.Clear;
-      BaseX.Clear;
-      BaseY.Clear;
-      BaseIdx.Clear;
-
-      For i := 0 to FormCheckListBox1.Items.Count - 1 do
-      begin
-        if not FormCheckListBox1.Checked[i] then
-          Continue;
-
-        NextAutoP := StrToAutoPos(FormCheckListBox1.Items[i]);
-
-        Rotation_Silk(Silkscreen, SilkscreenHor, NextAutoP);
-        if AlteredRotation = 1 then
-          Silkscreen.Rotation := 90 - Silkscreen.Rotation;
-
-        Silkscreen.Component.ChangeNameAutoposition := NextAutoP;
-        AutoPosDeltaAdjust(NextAutoP, 0, 0, Silkscreen, CompLayerName);
-
-        Rect := Get_Obj_Rect(Silkscreen);
-        BaseIdx.Add(IntToStr(i));
-        BaseL.Add(IntToStr(Rect.Left));
-        BaseB.Add(IntToStr(Rect.Bottom));
-        BaseR.Add(IntToStr(Rect.Right));
-        BaseT.Add(IntToStr(Rect.Top));
-        BaseX.Add(IntToStr(Silkscreen.XLocation));
-        BaseY.Add(IntToStr(Silkscreen.YLocation));
-      end;
-
-      // Scan rings outward; once a clear spot is found, later rings can only
-      // be further away, so the search stops early on most parts
-      BestScore := -1;
-      BestB := -1;
-      BestXoff := 0;
-      BestYoff := 0;
-      For r := 0 to WigSteps do
-      begin
-        if (BestScore >= 0) and ((r * r) >= BestScore) then
-          Break;
-
-        For xoff := -r to r do
-        begin
-          For yoff := -r to r do
-          begin
-            // Only the perimeter of ring r; inner cells were already tested
-            if (Abs(xoff) <> r) and (Abs(yoff) <> r) then
-              Continue;
-
-            Dist2 := (xoff * xoff) + (yoff * yoff);
-            if (BestScore >= 0) and (Dist2 >= BestScore) then
-              Continue;
-
-            dx := MilsToCoord(xoff * WIGGLE_STEP_MILS);
-            dy := MilsToCoord(yoff * WIGGLE_STEP_MILS);
-
-            For b := 0 to BaseIdx.Count - 1 do
-            begin
-              CandL := StrToInt(BaseL.Get(b)) + dx;
-              CandB := StrToInt(BaseB.Get(b)) + dy;
-              CandR := StrToInt(BaseR.Get(b)) + dx;
-              CandT := StrToInt(BaseT.Get(b)) + dy;
-
-              if Candidate_Is_Clear(CandL, CandB, CandR, CandT) then
-              begin
-                BestScore := Dist2;
-                BestB := b;
-                BestXoff := xoff;
-                BestYoff := yoff;
-                Break; // Earlier bases are preferred at the same offset
-              end;
-            end;
-          end;
-        end;
-      end;
-
-      if BestB >= 0 then
-      begin
-        // PLACED: commit the closest clear position found
-        ChosenIdx := StrToInt(BaseIdx.Get(BestB));
-        NextAutoP := StrToAutoPos(FormCheckListBox1.Items[ChosenIdx]);
-
-        dx := MilsToCoord(BestXoff * WIGGLE_STEP_MILS);
-        dy := MilsToCoord(BestYoff * WIGGLE_STEP_MILS);
-
-        Silkscreen.BeginModify;
-
-        Rotation_Silk(Silkscreen, SilkscreenHor, NextAutoP);
-        if AlteredRotation = 1 then
-          Silkscreen.Rotation := 90 - Silkscreen.Rotation;
-
-        Silkscreen.Component.ChangeNameAutoposition := NextAutoP;
-        Silkscreen.MoveToXY(StrToInt(BaseX.Get(BestB)) + dx,
-          StrToInt(BaseY.Get(BestB)) + dy);
-
-        Silkscreen.EndModify;
-
-        result := True;
-        Exit;
-      end;
-
-      if SilkscreenIsFixedSize then
-        Break;
-
-      if (CoordToMils(Silkscreen.size) - SILK_SIZE_DELTA) < ABS_MIN_SILK_SIZE
-      then
-        Break;
-
-      // No placement found, try reducing silkscreen size
-      Silkscreen.size := Silkscreen.size - MilsToCoord(SILK_SIZE_DELTA);
-      if SilkscreenIsFixedWidth then
-        Silkscreen.Width := SilkscreenFixedWidth
-      else
-        Silkscreen.Width := Int(2 * (Silkscreen.size / 10) - 10000);
-    end;
-  end;
-
-  // Still not placed: reset size and park the designator off the board again
-  Silkscreen.BeginModify;
-
-  SlkSize := Get_Silk_Size(Silkscreen, MIN_SILK_SIZE);
-  if SilkscreenIsFixedSize then
-    Silkscreen.size := SilkscreenFixedSize
-  else
-    Silkscreen.size := MilsToCoord(SlkSize);
-  if SilkscreenIsFixedWidth then
-    Silkscreen.Width := SilkscreenFixedWidth
-  else
-    Silkscreen.Width := 2 * (Silkscreen.size / 10);
-
-  Rotation_MatchSilk2Comp(Silkscreen);
-
-  Silkscreen.EndModify;
-
-  Silkscreen.BeginModify;
-
-  Silkscreen.Component.ChangeNameAutoposition := eAutoPos_Manual;
-
-  Silkscreen.MoveToXY(Board.XOrigin - 1000000, Board.YOrigin + 1000000);
-
-  Silkscreen.EndModify;
 end;
 
 procedure RunGUI;
@@ -1572,14 +1292,13 @@ procedure Main(Place_Selected: Boolean; Place_OverComp: Boolean;
   Place_Hide: Boolean; Place_RestoreOriginal: Boolean;
   AllowUnderList: TStringList);
 const
-  OFFSET_CNT = 3; // Number of attempts to offset position in x or y directions
   STATUS_INTERVAL = 10; // Update messages panel/progress every N components
 var
   Silkscreen: IPCB_Text;
   Slk: IPCB_Text;
   Cmp: IPCB_Component;
   Iterator: IPCB_BoardIterator;
-  Count, PlaceCnt, Pass2Cnt, i: Integer;
+  Count, PlaceCnt, Pass2Cnt, SkippedCnt, i: Integer;
   NotPlaced: TObjectList;
   StillFailed: TObjectList;
   Remaining: TObjectList;
@@ -1603,6 +1322,7 @@ begin
   // Set cursor to waiting.
   Screen.Cursor := crHourGlass;
 
+  // Everything up to PostProcess is one undo step (Ctrl+Z)
   PCBServer.PreProcess;
 
   // Disables Online DRC during designator movement to improve speed
@@ -1620,7 +1340,7 @@ begin
   DictionaryCache := TStringList.Create;
   DictionaryCache.NameValueSeparator := '=';
 
-  // Create the obstacle/candidate caches used by Place_Silkscreen
+  // Create the obstacle/candidate caches used by Place_Designator
   ObsAL := TList.Create;
   ObsAB := TList.Create;
   ObsAR := TList.Create;
@@ -1636,6 +1356,10 @@ begin
   BaseX := TStringList.Create;
   BaseY := TStringList.Create;
   BaseIdx := TStringList.Create;
+  NbrL := TStringList.Create;
+  NbrB := TStringList.Create;
+  NbrR := TStringList.Create;
+  NbrT := TStringList.Create;
 
   // Board outline: candidates are polygon-tested only on non-rectangular boards
   BoardRect := Get_Obj_Rect(Board);
@@ -1662,37 +1386,53 @@ begin
     BoardIsRectangular := False;
   end;
 
-  // Unhide everything first so previously hidden designators get placed too.
-  // The Hide Designator failure option still applies at the end of the run.
-  if UnhideAllDesignators then
-    Unhide_All_Designators(0);
+  // Park point: 1 inch outside the lower left corner of the board, so parked
+  // designators can never block a spot on the board
+  ParkX := BoardRect.Left - MilsToCoord(1000);
+  ParkY := BoardRect.Bottom - MilsToCoord(1000);
 
-  // Initialize silk reference designators to board origin coordinates.
-  Move_Silk_Off_Board(Place_Selected);
+  // Unhide first so previously hidden designators get placed too. The Hide
+  // Designator failure option still applies at the end of the run.
+  if UnhideAllDesignators then
+    Unhide_All_Designators(Place_Selected);
 
   // Collect components sorted smallest-first: parts in dense clusters have the
-  // fewest viable spots, so they get first pick of the free space.
+  // fewest viable spots, so they get first pick of the free space. Hidden
+  // designators are left alone and not counted.
   Iterator := Board.BoardIterator_Create;
   Iterator.AddFilter_ObjectSet(MkSet(eComponentObject));
   Iterator.AddFilter_LayerSet(MkSet(eTopLayer, eBottomLayer));
   Iterator.AddFilter_Method(eProcessAll);
 
+  SkippedCnt := 0;
   SortedComps := TStringList.Create;
   Cmp := Iterator.FirstPCBObject;
   while (Cmp <> nil) do
   begin
     if (Place_Selected and Cmp.Selected) or (not(Place_Selected)) then
     begin
-      CmpRect := Get_Obj_Rect(Cmp);
-      SizeKey := Round(CoordToMils(CmpRect.Right - CmpRect.Left) +
-        CoordToMils(CmpRect.Top - CmpRect.Bottom));
-      // Fixed-width numeric key so the alphabetical sort is numeric
-      SortedComps.AddObject(IntToStr(100000000 + SizeKey), Cmp);
+      if (not Cmp.NameOn) or Cmp.Name.IsHidden then
+        Inc(SkippedCnt)
+      else
+      begin
+        CmpRect := Get_Obj_Rect(Cmp);
+        SizeKey := Round(CoordToMils(CmpRect.Right - CmpRect.Left) +
+          CoordToMils(CmpRect.Top - CmpRect.Bottom));
+        // Fixed-width numeric key so the alphabetical sort is numeric
+        SortedComps.AddObject(IntToStr(100000000 + SizeKey), Cmp);
+      end;
     end;
     Cmp := Iterator.NextPCBObject;
   end;
   Board.BoardIterator_Destroy(Iterator);
   SortedComps.Sort;
+
+  // Park every designator in scope outside the board (recorded for undo)
+  For i := 0 to SortedComps.Count - 1 do
+  begin
+    Cmp := SortedComps.Objects[i];
+    Park_Initial(Cmp.Name);
+  end;
 
   NotPlaced := TObjectList.Create;
   StillFailed := TObjectList.Create;
@@ -1708,14 +1448,11 @@ begin
     Cmp := SortedComps.Objects[i];
     Silkscreen := Cmp.Name;
 
-    if (Place_Silkscreen(Silkscreen, OFFSET_CNT)) then
-    begin
-      Inc(PlaceCnt);
-    end
+    if Place_Designator(Silkscreen, 0, TryAlteredRotation, PASS1_RADIUS,
+      PASS1_STEP, AMBIG_REJECT) then
+      Inc(PlaceCnt)
     else
-    begin
       NotPlaced.Add(Silkscreen);
-    end;
 
     Inc(Count);
 
@@ -1732,10 +1469,16 @@ begin
     end;
   end;
 
-  // Second pass: rotation flip for squarish components + wider offset search
-  PlaceCnt := PlaceCnt + Retry_Failed(NotPlaced, StillFailed, OFFSET_CNT);
+  // Retry: rotation flip for squarish components + wider offset search
+  if NotPlaced.Count > 0 then
+  begin
+    SetStatusBar(Format('APS retry: %d unplaced designator(s)...',
+      [NotPlaced.Count]));
+    PlaceCnt := PlaceCnt + Retry_Failed(NotPlaced, StillFailed);
+  end;
 
-  // 2nd pass: best-fit wiggle search around every allowed position
+  // 2nd pass: best-fit wiggle search around every allowed position, both
+  // rotations. Spots closer to another part are allowed here as a last resort.
   if WiggleEnabled and (StillFailed.Count > 0) then
   begin
     AddMessage('APS Event', Format('Running 2nd pass on %d unplaced designator(s)',
@@ -1753,7 +1496,8 @@ begin
     begin
       Slk := StillFailed[i];
 
-      if Wiggle_Place(Slk) then
+      if Place_Designator(Slk, 0, 1, WIGGLE_RADIUS, WIGGLE_STEP,
+        AMBIG_PENALIZE) then
       begin
         Inc(PlaceCnt);
         Inc(Pass2Cnt);
@@ -1780,6 +1524,13 @@ begin
   if Place_RestoreOriginal then
     Restore_Comp(StillFailed);
 
+  // List what is left so it can be fixed by hand
+  For i := 0 to StillFailed.Count - 1 do
+  begin
+    Slk := StillFailed[i];
+    AddMessage('APS Event', 'Not placed: ' + Slk.Text);
+  end;
+
   DictionaryCache.Free;
   TextProperites.Free;
   SortedComps.Free;
@@ -1799,6 +1550,10 @@ begin
   BaseX.Free;
   BaseY.Free;
   BaseIdx.Free;
+  NbrL.Free;
+  NbrB.Free;
+  NbrR.Free;
+  NbrT.Free;
 
   // Restore DRC setting
   if PCBSystemOptions <> nil then
@@ -1814,15 +1569,15 @@ begin
   Screen.Cursor := crArrow;
 
   AddMessage('APS Event',
-    Format('Placing finished with 0 contention(s). Failed to placed %d silkscreen(s) in %d Second(s)',
-    [Count - PlaceCnt, Trunc((Now() - StartTime) * 86400)]));
+    Format('Placing finished. Failed to place %d silkscreen(s), skipped %d hidden, in %d Second(s)',
+    [Count - PlaceCnt, SkippedCnt, Trunc((Now() - StartTime) * 86400)]));
   SetStatusBar(Format('APS: Finished. %d of %d designators placed',
     [PlaceCnt, Count]));
 
   if Count > 0 then
     ShowMessage('Script execution complete. ' + IntToStr(PlaceCnt) + ' out of '
       + IntToStr(Count) + ' Placed. ' + FloatToStr(Round((PlaceCnt / Count) *
-      100)) + '%')
+      100)) + '%' + NEWLINECODE + 'Ctrl+Z undoes the whole run.')
   else
     ShowMessage('Script execution complete. No components found to place.');
 end;
@@ -1876,6 +1631,7 @@ begin
   IniFile.WriteString('General', 'PositionDelta', PositionDeltaEdt.Text);
   IniFile.WriteBool('General', 'WiggleEnabled', WiggleChk.Checked);
   IniFile.WriteBool('General', 'UnhideAllDesignators', UnhideAllChk.Checked);
+  IniFile.WriteBool('General', 'AvoidAmbiguous', AmbigChk.Checked);
 
   // I know about loops, but...
   IniFile.WriteBool('General', 'Position1', PositionsClb.Checked[0]);
@@ -1927,6 +1683,8 @@ begin
     WiggleChk.Checked);
   UnhideAllChk.Checked := IniFile.ReadBool('General', 'UnhideAllDesignators',
     UnhideAllChk.Checked);
+  AmbigChk.Checked := IniFile.ReadBool('General', 'AvoidAmbiguous',
+    AmbigChk.Checked);
 
   // I know about loops, but...
   PositionsClb.Checked[0] := IniFile.ReadString('General', 'Position1',
@@ -1968,8 +1726,6 @@ begin
   HintLbl.Visible := True;
   HintLbl.Update;
 
-  MechLayerIDList.Free;
-
   Place_Selected := RG_Filter.ItemIndex = 1;
   Place_OverComp := RG_Failures.ItemIndex = 0;
   Place_Hide := RG_Failures.ItemIndex = 1;
@@ -2007,6 +1763,7 @@ begin
 
   WiggleEnabled := WiggleChk.Checked;
   UnhideAllDesignators := UnhideAllChk.Checked;
+  AvoidAmbiguous := AmbigChk.Checked;
 
   Main(Place_Selected, Place_OverComp, Place_Hide, Place_RestoreOriginal,
     AllowUnderList);
@@ -2030,14 +1787,10 @@ end;
 procedure TForm_PlaceSilk.cbCmpOutlineLayerChange(Sender: TObject);
 var
   idx: Integer;
-  LayerIdx: TLayer;
-  LayerObj: IPCB_LayerObject;
 begin
   idx := cbCmpOutlineLayer.GetItemIndex();
-  LayerObj := cbCmpOutlineLayer.Items[idx];
-
-  LayerIdx := String2Layer(cbCmpOutlineLayer.Text);
-  CmpOutlineLayerID := StrToInt(MechLayerIDList.Get(idx));
+  if (idx >= 0) and (idx < MechLayerIDList.Count) then
+    CmpOutlineLayerID := StrToInt(MechLayerIDList.Get(idx));
 end;
 
 procedure TForm_PlaceSilk.Form_PlaceSilkCreate(Sender: TObject);
@@ -2105,4 +1858,6 @@ procedure TForm_PlaceSilk.Form_PlaceSilkClose(Sender: TObject;
   var Action: TCloseAction);
 begin
   WriteToIniFile(ConfigFilename);
+  if Board <> nil then
+    MechLayerIDList.Free;
 end;
