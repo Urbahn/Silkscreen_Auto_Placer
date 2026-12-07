@@ -206,6 +206,54 @@ begin
   result := False;
 end;
 
+// Rule values are read through separate helpers because the property name
+// differs per rule kind and between Altium versions. Each name is tried in
+// its own try/except; -1 means "not found".
+function Rule_Silk_Gap(Rule: IPCB_Rule): TCoord;
+begin
+  result := -1;
+  try
+    result := Rule.SilkToSilkClearance;
+    Exit;
+  except
+  end;
+  try
+    result := Rule.Clearance;
+    Exit;
+  except
+  end;
+  try
+    result := Rule.Gap;
+  except
+    result := -1;
+  end;
+end;
+
+function Rule_Mask_Gap(Rule: IPCB_Rule): TCoord;
+begin
+  result := -1;
+  try
+    result := Rule.Gap;
+    Exit;
+  except
+  end;
+  try
+    result := Rule.Clearance;
+  except
+    result := -1;
+  end;
+end;
+
+function Rule_Mask_Expansion(Rule: IPCB_Rule): TCoord;
+begin
+  result := 0;
+  try
+    result := Rule.Expansion;
+  except
+    result := 0;
+  end;
+end;
+
 // Read the silkscreen clearance rules from the board. The largest enabled
 // value of each kind is used everywhere (conservative). Without rules, or with
 // the option off, the old fixed margins are used. Returns a summary message.
@@ -213,7 +261,7 @@ function Read_Clearance_Rules(Dummy: Integer): String;
 var
   Iterator: IPCB_BoardIterator;
   Rule: IPCB_Rule;
-  SilkGap, MaskGap, MaskExp: TCoord;
+  SilkGap, MaskGap, MaskExp, V: TCoord;
 begin
   // Old defaults: 1 mil around pads, designators may overlap by 4 mil
   PadMargin := PADPAD;
@@ -242,18 +290,21 @@ begin
       begin
         if Rule.RuleKind = eRule_SilkToSolderMaskClearance then
         begin
-          if Rule.Gap > MaskGap then
-            MaskGap := Rule.Gap;
+          V := Rule_Mask_Gap(Rule);
+          if V > MaskGap then
+            MaskGap := V;
         end
         else if Rule.RuleKind = eRule_SilkToSilkClearance then
         begin
-          if Rule.Gap > SilkGap then
-            SilkGap := Rule.Gap;
+          V := Rule_Silk_Gap(Rule);
+          if V > SilkGap then
+            SilkGap := V;
         end
         else if Rule.RuleKind = eRule_SolderMaskExpansion then
         begin
-          if Rule.Expansion > MaskExp then
-            MaskExp := Rule.Expansion;
+          V := Rule_Mask_Expansion(Rule);
+          if V > MaskExp then
+            MaskExp := V;
         end;
       end;
     except
@@ -285,9 +336,9 @@ begin
     'mm + silk to mask gap), silk to silk ' +
     FloatToStr(CoordToMMs(SilkLineGrow)) + 'mm';
   if MaskGap < 0 then
-    result := result + '. No Silk To Solder Mask rule found';
+    result := result + '. No Silk To Solder Mask rule value found';
   if SilkGap < 0 then
-    result := result + '. No Silk To Silk rule found';
+    result := result + '. No Silk To Silk rule value found';
 end;
 
 // Read a length typed in the GUI. A bare number is taken as mm and a comma
