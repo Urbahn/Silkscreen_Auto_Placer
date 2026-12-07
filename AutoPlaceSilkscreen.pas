@@ -206,52 +206,58 @@ begin
   result := False;
 end;
 
-// Rule values are read through separate helpers because the property name
-// differs per rule kind and between Altium versions. Each name is tried in
-// its own try/except; -1 means "not found".
-function Rule_Silk_Gap(Rule: IPCB_Rule): TCoord;
+// Read a length typed in the GUI. A bare number is taken as mm and a comma
+// is accepted as decimal point. Returns -1 if the text is not a valid length.
+function Parse_Length(S: String): TCoord;
+var
+  i: Integer;
+  c: String;
+  HasUnit: Boolean;
+  V: TCoord;
 begin
+  S := StringReplace(Trim(S), ',', '.', rfReplaceAll);
+  HasUnit := False;
+  For i := 1 to Length(S) do
+  begin
+    c := LowerCase(Copy(S, i, 1));
+    if (c >= 'a') and (c <= 'z') then
+      HasUnit := True;
+  end;
+  if not HasUnit then
+    S := S + 'mm';
+
+  V := 0;
   result := -1;
-  try
-    result := Rule.SilkToSilkClearance;
+  if S = 'mm' then
     Exit;
-  except
-  end;
-  try
-    result := Rule.Clearance;
-    Exit;
-  except
-  end;
-  try
-    result := Rule.Gap;
-  except
-    result := -1;
-  end;
+  if StringToCoordUnit(S, V, eMetric) then
+    if V >= 0 then
+      result := V;
 end;
 
-function Rule_Mask_Gap(Rule: IPCB_Rule): TCoord;
+// Value of a rule, read from its description text, e.g.
+// "Silk To Solder Mask (Clearance=0.15mm) (IsPad),(All)" -> 0.15 mm.
+// Text after the first "=" in the first bracket, or the whole first bracket.
+// Returns -1 if no length can be read.
+function Rule_Value(Rule: IPCB_Rule): TCoord;
+var
+  D: String;
+  p: Integer;
 begin
   result := -1;
-  try
-    result := Rule.Gap;
+  D := Rule.Descriptor;
+  p := Pos('(', D);
+  if p = 0 then
     Exit;
-  except
-  end;
-  try
-    result := Rule.Clearance;
-  except
-    result := -1;
-  end;
-end;
-
-function Rule_Mask_Expansion(Rule: IPCB_Rule): TCoord;
-begin
-  result := 0;
-  try
-    result := Rule.Expansion;
-  except
-    result := 0;
-  end;
+  D := Copy(D, p + 1, Length(D));
+  p := Pos(')', D);
+  if p = 0 then
+    Exit;
+  D := Copy(D, 1, p - 1);
+  p := Pos('=', D);
+  if p > 0 then
+    D := Copy(D, p + 1, Length(D));
+  result := Parse_Length(D);
 end;
 
 // Read the silkscreen clearance rules from the board. The largest enabled
@@ -262,6 +268,7 @@ var
   Iterator: IPCB_BoardIterator;
   Rule: IPCB_Rule;
   SilkGap, MaskGap, MaskExp, V: TCoord;
+  Found: String;
 begin
   // Old defaults: 1 mil around pads, designators may overlap by 4 mil
   PadMargin := PADPAD;
@@ -277,6 +284,7 @@ begin
   SilkGap := -1;
   MaskGap := -1;
   MaskExp := 0;
+  Found := '';
 
   Iterator := Board.BoardIterator_Create;
   Iterator.AddFilter_ObjectSet(MkSet(eRuleObject));
@@ -290,19 +298,25 @@ begin
       begin
         if Rule.RuleKind = eRule_SilkToSolderMaskClearance then
         begin
-          V := Rule_Mask_Gap(Rule);
+          V := Rule_Value(Rule);
+          Found := Found + ' | ' + Rule.Descriptor + ' -> ' +
+            FloatToStr(CoordToMMs(V)) + 'mm';
           if V > MaskGap then
             MaskGap := V;
         end
         else if Rule.RuleKind = eRule_SilkToSilkClearance then
         begin
-          V := Rule_Silk_Gap(Rule);
+          V := Rule_Value(Rule);
+          Found := Found + ' | ' + Rule.Descriptor + ' -> ' +
+            FloatToStr(CoordToMMs(V)) + 'mm';
           if V > SilkGap then
             SilkGap := V;
         end
         else if Rule.RuleKind = eRule_SolderMaskExpansion then
         begin
-          V := Rule_Mask_Expansion(Rule);
+          V := Rule_Value(Rule);
+          Found := Found + ' | ' + Rule.Descriptor + ' -> ' +
+            FloatToStr(CoordToMMs(V)) + 'mm';
           if V > MaskExp then
             MaskExp := V;
         end;
@@ -339,35 +353,7 @@ begin
     result := result + '. No Silk To Solder Mask rule value found';
   if SilkGap < 0 then
     result := result + '. No Silk To Silk rule value found';
-end;
-
-// Read a length typed in the GUI. A bare number is taken as mm and a comma
-// is accepted as decimal point. Returns -1 if the text is not a valid length.
-function Parse_Length(S: String): TCoord;
-var
-  i: Integer;
-  c: String;
-  HasUnit: Boolean;
-  V: TCoord;
-begin
-  S := StringReplace(Trim(S), ',', '.', rfReplaceAll);
-  HasUnit := False;
-  For i := 1 to Length(S) do
-  begin
-    c := LowerCase(Copy(S, i, 1));
-    if (c >= 'a') and (c <= 'z') then
-      HasUnit := True;
-  end;
-  if not HasUnit then
-    S := S + 'mm';
-
-  V := 0;
-  result := -1;
-  if S = 'mm' then
-    Exit;
-  if StringToCoordUnit(S, V, eMetric) then
-    if V >= 0 then
-      result := V;
+  result := result + Found;
 end;
 
 { ..............................................................................
