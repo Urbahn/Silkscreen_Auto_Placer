@@ -117,13 +117,13 @@ object Form_PlaceSilk: TForm_PlaceSilk
     TabOrder = 4
   end
   object cbCmpOutlineLayer: TComboBox
-    Hint = 'Mechanical layer with the 3D/component bodies. Designators are kept off the outline of every component that has a body on this layer.'
+    Hint = 'Which components the designators must stay off. Any component: every part on the same side. 3D bodies on any layer: parts with a body on any layer. Or one mechanical layer.'
     Left = 15
     Top = 218
     Width = 193
     Height = 21
+    Style = csDropDownList
     TabOrder = 5
-    Text = 'cbCmpOutlineLayer'
     OnChange = cbCmpOutlineLayerChange
   end
   object chkAvoidVias: TCheckBox
@@ -167,7 +167,7 @@ object Form_PlaceSilk: TForm_PlaceSilk
     TabOrder = 8
   end
   object FixedSizeEdt: TEdit
-    Hint = 'Text height used when Fixed Size is on. Units like mm or mil are allowed.'
+    Hint = 'Text height used when Fixed Size is on. A plain number is mm; add a unit for other units, e.g. 30mil.'
     Left = 96
     Top = 340
     Width = 113
@@ -187,7 +187,7 @@ object Form_PlaceSilk: TForm_PlaceSilk
     TabOrder = 10
   end
   object FixedWidthEdt: TEdit
-    Hint = 'Stroke width used when Fixed Width is on. Units like mm or mil are allowed.'
+    Hint = 'Stroke width used when Fixed Width is on. A plain number is mm; add a unit for other units, e.g. 6mil.'
     Left = 96
     Top = 364
     Width = 113
@@ -196,7 +196,7 @@ object Form_PlaceSilk: TForm_PlaceSilk
     Text = '0.15mm'
   end
   object PositionDeltaEdt: TEdit
-    Hint = 'Gap between the component edge and the designator.'
+    Hint = 'Gap between the component edge and the designator. A plain number is mm.'
     Left = 226
     Top = 364
     Width = 214
@@ -263,5 +263,16 @@ object Form_PlaceSilk: TForm_PlaceSilk
     Checked = True
     State = cbChecked
     TabOrder = 17
+  end
+  object RulesChk: TCheckBox
+    Left = 226
+    Top = 418
+    Width = 214
+    Height = 17
+    Hint = 'Keep the clearances from the Silk To Solder Mask (plus solder mask expansion) and Silk To Silk design rules. Off: 1 mil around pads, designators may overlap 4 mil.'
+    Caption = 'Use Clearance Rules'
+    Checked = True
+    State = cbChecked
+    TabOrder = 18
   end
 end

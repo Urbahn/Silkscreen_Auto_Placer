@@ -74,6 +74,8 @@ var
   AllowUnderList: TStringList;
   MechLayerIDList: TStringList;
   Board: IPCB_Board;
+  // -2 = every component is an obstacle, -1 = components with a 3D body on
+  // any layer, otherwise components with a body on this mechanical layer
   CmpOutlineLayerID: Integer;
   AvoidVias: Boolean;
   DictionaryCache: TStringList;
@@ -89,6 +91,14 @@ var
   WiggleEnabled: Boolean;
   UnhideAllDesignators: Boolean;
   AvoidAmbiguous: Boolean;
+  UseClearanceRules: Boolean;
+
+  // Clearances, from the board's design rules (or the old fixed defaults)
+  PadMargin: TCoord; // Grow pads by this (solder mask expansion + gap)
+  SilkLineGrow: TCoord; // Grow silk tracks/arcs by this (silk-to-silk gap)
+  DesigShrink: TCoord; // Shrink other designators by this (negative = grow)
+  TextShrink: TCoord; // Shrink other silk text by this (negative = grow)
+  CandShrink: TCoord; // Shrink the moving designator vs. silk text
 
   // Obstacle cache. Rebuilt once per component; rectangles are stored with any
   // padding margins and COORD_BIAS already baked in so candidate tests are
@@ -194,6 +204,119 @@ begin
     end;
   end;
   result := False;
+end;
+
+// Read the silkscreen clearance rules from the board. The largest enabled
+// value of each kind is used everywhere (conservative). Without rules, or with
+// the option off, the old fixed margins are used. Returns a summary message.
+function Read_Clearance_Rules(Dummy: Integer): String;
+var
+  Iterator: IPCB_BoardIterator;
+  Rule: IPCB_Rule;
+  SilkGap, MaskGap, MaskExp: TCoord;
+begin
+  // Old defaults: 1 mil around pads, designators may overlap by 4 mil
+  PadMargin := PADPAD;
+  SilkLineGrow := 0;
+  DesigShrink := SLKPAD;
+  TextShrink := 0;
+  CandShrink := SLKPAD;
+  result := 'Clearance rules not used (fixed defaults)';
+
+  if not UseClearanceRules then
+    Exit;
+
+  SilkGap := -1;
+  MaskGap := -1;
+  MaskExp := 0;
+
+  Iterator := Board.BoardIterator_Create;
+  Iterator.AddFilter_ObjectSet(MkSet(eRuleObject));
+  Iterator.AddFilter_LayerSet(AllLayers);
+  Iterator.AddFilter_Method(eProcessAll);
+  Rule := Iterator.FirstPCBObject;
+  while Rule <> nil do
+  begin
+    try
+      if Rule.Enabled then
+      begin
+        if Rule.RuleKind = eRule_SilkToSolderMaskClearance then
+        begin
+          if Rule.Gap > MaskGap then
+            MaskGap := Rule.Gap;
+        end
+        else if Rule.RuleKind = eRule_SilkToSilkClearance then
+        begin
+          if Rule.Gap > SilkGap then
+            SilkGap := Rule.Gap;
+        end
+        else if Rule.RuleKind = eRule_SolderMaskExpansion then
+        begin
+          if Rule.Expansion > MaskExp then
+            MaskExp := Rule.Expansion;
+        end;
+      end;
+    except
+    end;
+    Rule := Iterator.NextPCBObject;
+  end;
+  Board.BoardIterator_Destroy(Iterator);
+
+  // Silk to solder mask: keep the gap from the mask opening, which is the
+  // pad grown by the solder mask expansion
+  if MaskGap >= 0 then
+  begin
+    PadMargin := MaskExp + MaskGap;
+    if PadMargin < PADPAD then
+      PadMargin := PADPAD;
+  end;
+
+  // Silk to silk: no overlap allowed any more, keep the full gap instead
+  if SilkGap >= 0 then
+  begin
+    SilkLineGrow := SilkGap;
+    DesigShrink := -SilkGap;
+    TextShrink := -SilkGap;
+    CandShrink := 0;
+  end;
+
+  result := 'Clearances used: pads ' + FloatToStr(CoordToMMs(PadMargin)) +
+    'mm (solder mask expansion ' + FloatToStr(CoordToMMs(MaskExp)) +
+    'mm + silk to mask gap), silk to silk ' +
+    FloatToStr(CoordToMMs(SilkLineGrow)) + 'mm';
+  if MaskGap < 0 then
+    result := result + '. No Silk To Solder Mask rule found';
+  if SilkGap < 0 then
+    result := result + '. No Silk To Silk rule found';
+end;
+
+// Read a length typed in the GUI. A bare number is taken as mm and a comma
+// is accepted as decimal point. Returns -1 if the text is not a valid length.
+function Parse_Length(S: String): TCoord;
+var
+  i: Integer;
+  c: String;
+  HasUnit: Boolean;
+  V: TCoord;
+begin
+  S := StringReplace(Trim(S), ',', '.', rfReplaceAll);
+  HasUnit := False;
+  For i := 1 to Length(S) do
+  begin
+    c := LowerCase(Copy(S, i, 1));
+    if (c >= 'a') and (c <= 'z') then
+      HasUnit := True;
+  end;
+  if not HasUnit then
+    S := S + 'mm';
+
+  V := 0;
+  result := -1;
+  if S = 'mm' then
+    Exit;
+  if StringToCoordUnit(S, V, eMetric) then
+    if V >= 0 then
+      result := V;
 end;
 
 { ..............................................................................
@@ -318,13 +441,49 @@ begin
   OwnR := Rect.Right;
   OwnT := Rect.Top;
 
-  // Component bodies -> parent component footprint rectangles. These go FIRST
-  // so everything they fully cover (a neighbor's pads etc.) can be pruned.
-  if CmpOutlineLayerID <> 0 then
+  // Components on the same side. In "Any component" mode every one of them
+  // is an obstacle; they also feed the "closest to own part" check.
+  // Obstacles from components and bodies go FIRST so everything they fully
+  // cover (a neighbor's pads etc.) can be pruned.
+  if (CmpOutlineLayerID = -2) or AvoidAmbiguous then
+  begin
+    Iterator := Board.SpatialIterator_Create;
+    Iterator.AddFilter_ObjectSet(MkSet(eComponentObject));
+    Iterator.AddFilter_LayerSet(MkSet(Own.Layer));
+    Iterator.AddFilter_Area(RegionL, RegionB, RegionR, RegionT);
+    Cmp := Iterator.FirstPCBObject;
+    while Cmp <> nil do
+    begin
+      if (Cmp.Layer = Own.Layer) and (not Allow_Under(Cmp, AllowUnderList))
+      then
+      begin
+        Rect := Get_Obj_Rect(Cmp);
+        if CmpOutlineLayerID = -2 then
+          Cache_Add_Rect(False, Rect.Left, Rect.Bottom, Rect.Right, Rect.Top);
+        if AvoidAmbiguous and (Cmp.I_ObjectAddress <> Own.I_ObjectAddress) then
+        begin
+          NbrL.Add(IntToStr(Rect.Left));
+          NbrB.Add(IntToStr(Rect.Bottom));
+          NbrR.Add(IntToStr(Rect.Right));
+          NbrT.Add(IntToStr(Rect.Top));
+        end;
+      end;
+      Cmp := Iterator.NextPCBObject;
+    end;
+    Board.SpatialIterator_Destroy(Iterator);
+  end;
+
+  // Component bodies -> parent component footprint rectangles. One chosen
+  // mechanical layer, or any layer (top and bottom bodies usually sit on a
+  // pair of layers, so this covers both sides at once).
+  if (CmpOutlineLayerID = -1) or (CmpOutlineLayerID > 0) then
   begin
     Iterator := Board.SpatialIterator_Create;
     Iterator.AddFilter_ObjectSet(MkSet(eComponentBodyObject));
-    Iterator.AddFilter_LayerSet(MkSet(CmpOutlineLayerID));
+    if CmpOutlineLayerID = -1 then
+      Iterator.AddFilter_LayerSet(AllLayers)
+    else
+      Iterator.AddFilter_LayerSet(MkSet(CmpOutlineLayerID));
     Iterator.AddFilter_Area(RegionL, RegionB, RegionR, RegionT);
     Obj := Iterator.FirstPCBObject;
     while Obj <> nil do
@@ -335,7 +494,7 @@ begin
 
         // Allow under are user defined reference designators that can be ignored
         if (Cmp <> nil) and (not Allow_Under(Cmp, AllowUnderList)) and
-          (Cmp.Name.Layer = Slk.Layer) then
+          (Cmp.Layer = Own.Layer) then
         begin
           Rect := Get_Obj_Rect(Cmp);
           Cache_Add_Rect(False, Rect.Left, Rect.Bottom, Rect.Right, Rect.Top);
@@ -346,30 +505,6 @@ begin
     Board.SpatialIterator_Destroy(Iterator);
   end;
   BodyRectCnt := ObsAL.Count;
-
-  // Neighbor components on the same side, for the "closest to own part" check
-  if AvoidAmbiguous then
-  begin
-    Iterator := Board.SpatialIterator_Create;
-    Iterator.AddFilter_ObjectSet(MkSet(eComponentObject));
-    Iterator.AddFilter_LayerSet(MkSet(Own.Layer));
-    Iterator.AddFilter_Area(RegionL, RegionB, RegionR, RegionT);
-    Cmp := Iterator.FirstPCBObject;
-    while Cmp <> nil do
-    begin
-      if (Cmp.I_ObjectAddress <> Own.I_ObjectAddress) and
-        (Cmp.Layer = Own.Layer) and (not Allow_Under(Cmp, AllowUnderList)) then
-      begin
-        Rect := Get_Obj_Rect(Cmp);
-        NbrL.Add(IntToStr(Rect.Left));
-        NbrB.Add(IntToStr(Rect.Bottom));
-        NbrR.Add(IntToStr(Rect.Right));
-        NbrT.Add(IntToStr(Rect.Top));
-      end;
-      Cmp := Iterator.NextPCBObject;
-    end;
-    Board.SpatialIterator_Destroy(Iterator);
-  end;
 
   // Silkscreen text, tracks & arcs on the same overlay layer
   Iterator := Board.SpatialIterator_Create;
@@ -387,10 +522,10 @@ begin
         if not (Obj.IsDesignator and (Obj.Text = Slk.Text)) then
         begin
           Rect := Get_Obj_Rect(Obj);
-          // Designators tolerate a small mutual overlap (SLKPAD, baked in here)
-          Delta := 0;
+          // Silk-to-silk margin baked in (see Read_Clearance_Rules)
+          Delta := TextShrink;
           if Obj.IsDesignator then
-            Delta := SLKPAD;
+            Delta := DesigShrink;
           Cache_Add_Rect(True, Rect.Left + Delta, Rect.Bottom + Delta,
             Rect.Right - Delta, Rect.Top - Delta);
         end;
@@ -398,7 +533,8 @@ begin
       else
       begin
         Rect := Obj.BoundingRectangle;
-        Cache_Add_Rect(False, Rect.Left, Rect.Bottom, Rect.Right, Rect.Top);
+        Cache_Add_Rect(False, Rect.Left - SilkLineGrow, Rect.Bottom -
+          SilkLineGrow, Rect.Right + SilkLineGrow, Rect.Top + SilkLineGrow);
       end;
     end;
     Obj := Iterator.NextPCBObject;
@@ -420,7 +556,7 @@ begin
     begin
       Delta := 0;
       if Obj.ObjectId = ePadObject then
-        Delta := PADPAD;
+        Delta := PadMargin;
       Rect := Obj.BoundingRectangle;
       Cache_Add_Rect(False, Rect.Left - Delta, Rect.Bottom - Delta,
         Rect.Right + Delta, Rect.Top + Delta);
@@ -461,11 +597,11 @@ begin
       Exit;
   end;
 
-  // Other silkscreen text; the moving designator shrinks by SLKPAD too
-  Ls := Lb + SLKPAD;
-  Bs := Bb + SLKPAD;
-  Rs := Rb - SLKPAD;
-  Ts := Tb - SLKPAD;
+  // Other silkscreen text (CandShrink allows the old small overlap)
+  Ls := Lb + CandShrink;
+  Bs := Bb + CandShrink;
+  Rs := Rb - CandShrink;
+  Ts := Tb - CandShrink;
   For i := 0 to ObsBL.Count - 1 do
   begin
     if not((Bs > ObsBT.Items[i]) or (Ts < ObsBB.Items[i]) or
@@ -767,11 +903,25 @@ begin
   Silk.MoveByXY(dx + MilsToCoord(X_offset), dy + MilsToCoord(Y_offset));
 end;
 
+// Bottom side test by layer name, which works with old and new layer IDs
+function Is_Bottom_Text(Text: IPCB_Text): Boolean;
+begin
+  result := Layer2String(Text.Layer) = 'Bottom Overlay';
+  if not result then
+    result := Layer2String(Text.Component.Layer) = 'Bottom Layer';
+end;
+
+// Readable angles: top side 0 (horizontal) / 90 (vertical),
+// bottom side (mirrored text) 0 / 270
 function MirrorBottomRotation(Text: IPCB_Text; Rotation: TAngle): TAngle;
 begin
   result := Rotation;
-  if Text.Layer = eBottomOverlay then
+  if Is_Bottom_Text(Text) then
+  begin
     result := 360 - Rotation;
+    if result >= 360 then
+      result := result - 360;
+  end;
 end;
 
 // Horizontal (0) or vertical (90) text, mirrored correctly on the bottom side
@@ -1101,6 +1251,8 @@ begin
 
         Rotation_Silk(Silkscreen, SilkscreenHor, NextAutoP, AlteredRotation);
         Cmp.ChangeNameAutoposition := NextAutoP;
+        // Again, in case the autoposition changed the rotation
+        Rotation_Silk(Silkscreen, SilkscreenHor, NextAutoP, AlteredRotation);
         AutoPosDeltaAdjust(NextAutoP, 0, 0, Silkscreen, CompLayerName);
 
         Rect := Get_Obj_Rect(Silkscreen);
@@ -1189,6 +1341,7 @@ begin
         Apply_Size(Silkscreen, SizeC);
         Rotation_Silk(Silkscreen, SilkscreenHor, NextAutoP, AlteredRotation);
         Cmp.ChangeNameAutoposition := NextAutoP;
+        Rotation_Silk(Silkscreen, SilkscreenHor, NextAutoP, AlteredRotation);
         Silkscreen.MoveToXY(StrToInt(BaseX.Get(BestB)) + dx,
           StrToInt(BaseY.Get(BestB)) + dy);
 
@@ -1385,6 +1538,8 @@ begin
   except
     BoardIsRectangular := False;
   end;
+
+  AddMessage('APS Event', Read_Clearance_Rules(0));
 
   // Park point: 1 inch outside the lower left corner of the board, so parked
   // designators can never block a spot on the board
@@ -1632,6 +1787,8 @@ begin
   IniFile.WriteBool('General', 'WiggleEnabled', WiggleChk.Checked);
   IniFile.WriteBool('General', 'UnhideAllDesignators', UnhideAllChk.Checked);
   IniFile.WriteBool('General', 'AvoidAmbiguous', AmbigChk.Checked);
+  IniFile.WriteBool('General', 'UseClearanceRules', RulesChk.Checked);
+  IniFile.WriteString('General', 'OutlineLayer', cbCmpOutlineLayer.Text);
 
   // I know about loops, but...
   IniFile.WriteBool('General', 'Position1', PositionsClb.Checked[0]);
@@ -1651,6 +1808,7 @@ end;
 procedure ReadFromIniFile(AFileName: String);
 var
   IniFile: TIniFile;
+  idx: Integer;
 begin
   IniFile := TIniFile.Create(AFileName);
 
@@ -1685,6 +1843,15 @@ begin
     UnhideAllChk.Checked);
   AmbigChk.Checked := IniFile.ReadBool('General', 'AvoidAmbiguous',
     AmbigChk.Checked);
+  RulesChk.Checked := IniFile.ReadBool('General', 'UseClearanceRules',
+    RulesChk.Checked);
+  idx := cbCmpOutlineLayer.Items.IndexOf(IniFile.ReadString('General',
+    'OutlineLayer', ''));
+  if idx >= 0 then
+  begin
+    cbCmpOutlineLayer.ItemIndex := idx;
+    CmpOutlineLayerID := StrToInt(MechLayerIDList.Get(idx));
+  end;
 
   // I know about loops, but...
   PositionsClb.Checked[0] := IniFile.ReadString('General', 'Position1',
@@ -1721,7 +1888,6 @@ var
   Place_RestoreOriginal: Boolean;
   StrNoSpace: TPCBString;
   i: Integer;
-  DisplayUnit: TUnit;
 begin
   HintLbl.Visible := True;
   HintLbl.Update;
@@ -1740,15 +1906,20 @@ begin
     Split(',', StrNoSpace, AllowUnderList);
   end;
 
-  DisplayUnit := Board.DisplayUnit;
-  StringToCoordUnit(PositionDeltaEdt.Text, SilkscreenPositionDelta,
-    DisplayUnit);
-
-  DisplayUnit := Board.DisplayUnit;
-  StringToCoordUnit(FixedSizeEdt.Text, SilkscreenFixedSize, DisplayUnit);
-
-  DisplayUnit := Board.DisplayUnit;
-  StringToCoordUnit(FixedWidthEdt.Text, SilkscreenFixedWidth, DisplayUnit);
+  // Lengths: a bare number means mm; anything unreadable stops the run
+  SilkscreenPositionDelta := Parse_Length(PositionDeltaEdt.Text);
+  SilkscreenFixedSize := Parse_Length(FixedSizeEdt.Text);
+  SilkscreenFixedWidth := Parse_Length(FixedWidthEdt.Text);
+  if (SilkscreenPositionDelta < 0) or (FixedSizeChk.Checked and
+    (SilkscreenFixedSize <= 0)) or (FixedWidthChk.Checked and
+    (SilkscreenFixedWidth <= 0)) then
+  begin
+    AllowUnderList.Free;
+    HintLbl.Visible := False;
+    ShowMessage('Could not read Position Delta, Fixed Size or Fixed Width.' +
+      NEWLINECODE + 'Use a number in mm (e.g. 0.8) or add a unit (e.g. 30mil).');
+    Exit;
+  end;
 
   SilkscreenIsFixedSize := FixedSizeChk.Checked;
   SilkscreenIsFixedWidth := FixedWidthChk.Checked;
@@ -1764,6 +1935,7 @@ begin
   WiggleEnabled := WiggleChk.Checked;
   UnhideAllDesignators := UnhideAllChk.Checked;
   AvoidAmbiguous := AmbigChk.Checked;
+  UseClearanceRules := RulesChk.Checked;
 
   Main(Place_Selected, Place_OverComp, Place_Hide, Place_RestoreOriginal,
     AllowUnderList);
@@ -1794,12 +1966,9 @@ begin
 end;
 
 procedure TForm_PlaceSilk.Form_PlaceSilkCreate(Sender: TObject);
-const
-  DEFAULT_CMP_OUTLINE_LAYER = 'Mechanical 13';
 var
   MechIterator: IPCB_LayerObjectIterator;
   LayerObj: IPCB_LayerObject;
-  idx: Integer;
 begin
   // Retrieve the current board
   Board := PCBServer.GetCurrentPCBBoard;
@@ -1808,26 +1977,24 @@ begin
 
   MechLayerIDList := TStringList.Create;
 
-  idx := 0;
-  CmpOutlineLayerID := 0;
+  // Special choices first; "Any component" is the default because it also
+  // covers parts without a 3D body and bodies on either side's layer
+  cbCmpOutlineLayer.Items.Clear;
+  cbCmpOutlineLayer.Items.Add('<Any component>');
+  MechLayerIDList.Add('-2');
+  cbCmpOutlineLayer.Items.Add('<3D bodies on any layer>');
+  MechLayerIDList.Add('-1');
+
   MechIterator := Board.MechanicalLayerIterator;
   while MechIterator.Next do
   begin
     LayerObj := MechIterator.LayerObject;
-
-    cbCmpOutlineLayer.AddItem(LayerObj.Name, LayerObj);
+    cbCmpOutlineLayer.Items.Add(LayerObj.Name);
     MechLayerIDList.Add(IntToStr(LayerObj.V6_LayerID));
-
-    // Set default layer
-    if (LayerObj.Name = DEFAULT_CMP_OUTLINE_LAYER) or
-      (ContainsText(LayerObj.Name, 'Component Outline')) then
-    begin
-      cbCmpOutlineLayer.SetItemIndex(idx);
-      CmpOutlineLayerID := LayerObj.V6_LayerID;
-    end;
-
-    Inc(idx)
   end;
+
+  cbCmpOutlineLayer.ItemIndex := 0;
+  CmpOutlineLayerID := -2;
 
   RotationStrategy := RotationStrategyCb.GetItemIndex();
 

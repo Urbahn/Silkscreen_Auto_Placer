@@ -25,16 +25,18 @@ Settings are saved between runs in `AutoPlaceSilkscreen.ini` in Altium's applica
 | **Filter Options** | *Place Entire Board* places every visible designator. *Place Selected* only places designators of the components you selected before running. |
 | **Failed Placement Options** | What happens to designators that still have no spot at the end. *Center Over Components* puts them in the middle of their component. *Hide Designator* centers them and turns the designator display off. *Restore Original Position* puts them back exactly where they were before the run. |
 | **Allow Silk Under Specified Components** | Designators of components whose body the silkscreen may overlap (one per line or comma separated), e.g. shields or large connectors. Their pads are still avoided. |
-| **Component Outline Layer** | The mechanical layer that holds your component bodies (3D bodies). Designators are kept off every component that has a body on this layer. Defaults to *Mechanical 13* or a layer named *Component Outline*. |
+| **Component Outline Layer** | Which components the designators must stay off (their outline is the component's bounding box without designator and comment).<br>*&lt;Any component&gt;* (default): every component on the same side. Also covers parts without a 3D body, so nothing ends up under a relay, connector, etc.<br>*&lt;3D bodies on any layer&gt;*: only components that have a 3D body. Works for both sides, even when top and bottom bodies sit on a pair of mechanical layers.<br>*A mechanical layer*: only components with a body on that one layer. |
 | **Avoid VIAs** | Treat vias as obstacles. Turn it off if your vias are tented and silkscreen over them is fine. |
-| **Rotation Strategy** | How each designator is turned (always horizontal or vertical; mirrored correctly on the bottom side):<br>*Component Rotation*: horizontal for parts at 0/180°, vertical for parts at 90/270°.<br>*Horizontal Rotation*: always horizontal.<br>*Along Side*: vertical when placed left/right of the part, horizontal above/below.<br>*Along Axel*: along the longer side of the part.<br>*Along Pins*: along the longest row of pads.<br>*KLC Style*: like the KiCad library convention, decided from where the other pads sit relative to pin 1. |
+| **Rotation Strategy** | How each designator is turned. Text is always readable: 0° or 90° on the top side, 0° or 270° on the bottom side (mirrored text).<br>*Component Rotation*: horizontal for parts at 0/180°, vertical for parts at 90/270°.<br>*Horizontal Rotation*: always horizontal.<br>*Along Side*: vertical when placed left/right of the part, horizontal above/below.<br>*Along Axel*: along the longer side of the part.<br>*Along Pins*: along the longest row of pads.<br>*KLC Style*: like the KiCad library convention, decided from where the other pads sit relative to pin 1. |
 | **Try Altered Rotation** | If a designator does not fit, also try it turned 90° from what the strategy chose. |
+| **Units** | Fixed Size, Fixed Width and Position Delta take a plain number in **mm** (e.g. `0.8`), or a number with a unit (e.g. `30mil`). A comma works as the decimal point. If a value can't be read, the run stops with a message. |
 | **Fixed Size** | Use this text height for every designator. Off: height scales with the component (30–82 mil) and shrinks in 5 mil steps down to 25 mil when space is tight. |
 | **Fixed Width** | Use this stroke width for every designator. Off: the width is 1/5 of the text height. |
 | **Position** | Positions around the component that may be used. When several are free, the one higher in the list wins. |
 | **Position Delta** | Gap between the component and the designator. |
 | **Run 2nd Pass** | For designators still unplaced, search up to 100 mil around every position in both rotations and take the closest free spot. |
 | **Avoid Ambiguous Spots** | Reject spots that are closer to another component than to the designator's own component, so readers don't pair the label with the wrong part. The 2nd pass still uses such a spot as a last resort. Components in the "Allow Silk Under" list are ignored for this check. |
+| **Use Clearance Rules** | Keep the board's silkscreen clearances. The largest enabled value of each rule kind is used for every object:<br>*Silk To Solder Mask Clearance*: gap from each pad, measured from the solder mask opening (the pad plus the largest *Solder Mask Expansion*).<br>*Silk To Silk Clearance*: gap to all other silkscreen. Designators may no longer overlap each other.<br>The values used are listed in the Messages panel. Off: the old fixed values, 1 mil around pads and up to 4 mil overlap between designators. |
 | **Unhide All Designators** | Before placing, turn hidden designators back on (within the filter) so ones hidden by an earlier run are placed too. Designators that stay hidden are skipped and not counted. |
 
 ## How placement works
@@ -63,7 +65,7 @@ The whole run is a single undo step. Before a designator or its component is cha
 - **Non-rectangular boards**: candidate positions are checked against the actual board outline polygon.
 
 ## Things to try in future
-- Can I use clearance rules? IPCB_SilkToSilkClearanceRule (replace the fixed 4 mil silk / 1 mil pad margins)
+- Apply clearance rules per object (rule scopes, per-pad solder mask expansion) instead of the largest value for everything
 - Only allow 2 silk designators close to eachother if they are perpendicular to eachother
 - Use the real component body / courtyard shape instead of its bounding box
 - Rip-up and retry: move an already placed neighbor to make room for a failed designator
